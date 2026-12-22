@@ -1,0 +1,83 @@
+From 7deda9be2cb0c660badaf1487dc3cce62f1525bd Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Tue, 15 Dec 2026 03:56:18 +0100
+Subject: [PATCH 2/4] [M68k] Load 0x8000-0xFFFF into address registers in full
+
+ExpandMOVI used movea.w for any immediate that fit in 16 unsigned bits,
+but movea.w sign-extends: 0xFFFF became 0xFFFFFFFF in the register.
+Use movea.w only for immediates that are signed 16-bit values once read
+as 32-bit ones.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp  |  5 ++--
+ llvm/test/CodeGen/M68k/Data/load-imm.ll | 39 ++++++++++++++++++++++++-
+ 2 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 6f3d198d1..10bce4576 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -408,11 +408,12 @@ bool M68kInstrInfo::ExpandMOVI(MachineInstrBuilder &MIB, MVT MVTSize) const {
+     MIB->removeFromParent();
+ 
+     // movea.w implicitly sign extends to the full register width,
+-    // so exploit that if the immediate fits in the correct range.
++    // so exploit that if the immediate fits in the correct range:
++    // a signed 16-bit value, not an unsigned one (0xFFFF would become -1).
+     //
+     // TODO: use lea imm.w, %an for further constants when 16-bit
+     // absolute addressing is implemented.
+-  } else if (AR32->contains(Reg) && isUInt<16>(Imm)) {
++  } else if (AR32->contains(Reg) && isInt<16>(SignExtend64<32>(Imm))) {
+     LLVM_DEBUG(dbgs() << "MOVEA w/ implicit extend\n");
+ 
+     unsigned SubReg = RI.getSubReg(Reg, M68k::MxSubRegIndex16Lo);
+diff --git a/llvm/test/CodeGen/M68k/Data/load-imm.ll b/llvm/test/CodeGen/M68k/Data/load-imm.ll
+index 5105e5573..26c6a2669 100644
+--- a/llvm/test/CodeGen/M68k/Data/load-imm.ll
++++ b/llvm/test/CodeGen/M68k/Data/load-imm.ll
+@@ -146,4 +146,41 @@ define ptr @return_large_nonnull() {
+ ; CHECK-NEXT:    move.l #74281, %a0
+ ; CHECK-NEXT:    rts
+   ret ptr inttoptr (i32 74281 to ptr)
+-}
+\ No newline at end of file
++}
++; movea.w sign-extends its immediate to 32 bits, so it can only load
++; constants in [-32768, 32767]; 0xFFFF and 0x8000 need movea.l.
++define ptr @return_0xffff_nonnull() {
++; CHECK-LABEL: return_0xffff_nonnull:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l #65535, %a0
++; CHECK-NEXT:    rts
++  ret ptr inttoptr (i32 65535 to ptr)
++}
++
++define ptr @return_0x8000_nonnull() {
++; CHECK-LABEL: return_0x8000_nonnull:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l #32768, %a0
++; CHECK-NEXT:    rts
++  ret ptr inttoptr (i32 32768 to ptr)
++}
++
++define ptr @return_0x7fff_nonnull() {
++; CHECK-LABEL: return_0x7fff_nonnull:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.w #32767, %a0
++; CHECK-NEXT:    rts
++  ret ptr inttoptr (i32 32767 to ptr)
++}
++
++define ptr @return_minus_one_nonnull() {
++; CHECK-LABEL: return_minus_one_nonnull:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.w #-1, %a0
++; CHECK-NEXT:    rts
++  ret ptr inttoptr (i32 -1 to ptr)
++}
