@@ -1,0 +1,80 @@
+From 7e31bb20dfbcdd2bc5dfe366a8d5a6b01a1c9418 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Tue, 15 Dec 2026 10:38:55 +0100
+Subject: [PATCH] [M68k] Collapse a MOVEM downwards only below every register
+
+M68kCollapseMOVEM merges MOVEMs at adjacent stack offsets into one. It
+let a register join the chain one slot below if it was lower than the
+whole mask taken as a number, that is lower than the highest register;
+but MOVEM stores in mask order from the lowest address, so the new
+register must precede every register in the chain. With d2 at 4(sp) and
+d6 at 8(sp), d5 at 0(sp) became movem.l %d2/%d5-%d6,(0,%sp): d2 went to
+0(sp), d5 to 4(sp). A spilled library base was reloaded from the slot of
+another value in the Amiga game.
+
+Compare the new register with the lowest one in the mask.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ .../lib/Target/M68k/M68kCollapseMOVEMPass.cpp |  6 +++-
+ llvm/test/CodeGen/M68k/CollapseMOVEM.mir      | 28 +++++++++++++++++++
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+index 38770a95d..af3d1a038 100644
+--- a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
++++ b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+@@ -94,9 +94,13 @@ public:
+   UpdateType classifyUpdateByMask(unsigned NewMask) const {
+     assert(NewMask && "Mask needs to select at least one register");
+ 
++    // MOVEM puts the registers in mask order, from the lowest address. A new
++    // register can go above the chain only if it follows every register in
++    // it, and below only if it precedes every one: being lower than the
++    // highest is not enough.
+     if (NewMask > Mask) {
+       return Ascending;
+-    } else if (NewMask < Mask) {
++    } else if (NewMask < (Mask & -Mask)) {
+       return Descending;
+     }
+ 
+diff --git a/llvm/test/CodeGen/M68k/CollapseMOVEM.mir b/llvm/test/CodeGen/M68k/CollapseMOVEM.mir
+index b0d7c5e46..b6c46ec10 100644
+--- a/llvm/test/CodeGen/M68k/CollapseMOVEM.mir
++++ b/llvm/test/CodeGen/M68k/CollapseMOVEM.mir
+@@ -174,3 +174,31 @@ body: |
+     MOVM32pm -4, $sp, 4
+ 
+ ...
++--- # CollapseMOVEM_Between
++#
++# A register below the highest of the chain but above the lowest cannot go
++# below it: d5 at (0,%sp) would land where MOVEM puts d2.
++#
++# CHECK-LABEL: CollapseMOVEM_Between_MR
++# CHECK:       movem.l %d2/%d6, (4,%sp)
++# CHECK-NEXT:  movem.l %d5, (0,%sp)
++name: CollapseMOVEM_Between_MR
++body: |
++  bb.0:
++    MOVM32pm  4, $sp,  4
++    MOVM32pm  8, $sp, 64
++    MOVM32pm  0, $sp, 32
++
++...
++#
++# CHECK-LABEL: CollapseMOVEM_Between_RM
++# CHECK:       movem.l (4,%sp), %d2/%d6
++# CHECK-NEXT:  movem.l (0,%sp), %d5
++name: CollapseMOVEM_Between_RM
++body: |
++  bb.0:
++    MOVM32mp  4,  4, $sp
++    MOVM32mp 64,  8, $sp
++    MOVM32mp 32,  0, $sp
++
++...
+-- 
+2.54.0 (Apple Git-157)
+

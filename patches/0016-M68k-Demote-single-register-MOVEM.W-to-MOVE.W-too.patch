@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Mon, 21 Dec 2026 07:01:28 +0100
+Subject: [PATCH] [M68k] Demote single-register MOVEM.W to MOVE.W too
+
+The demoter turned the single-register MOVEM.L spills and reloads into
+MOVE.L where the flags are dead, and left the 16-bit ones alone: the
+spills and reloads of byte and word registers, 1118 MOVEM.W in an
+Amiga game, 4 bytes each and on the 68020 about twice the cycles of a
+MOVE.W.
+
+Demote them the same way. A MOVEM.W stores the low word of the register
+and reloads it sign-extended to the whole register, of which only the
+byte or the word is read; MOVE.W moves the same word, and MOVEA.W, into
+an address register, sign-extends as MOVEM.W does and writes no flag.
+The spill of a byte register stores the word around it, with the word
+register marked undef and the byte register as an implicit use.
+
+demote-movem-word.mir covers a word, a byte and the flags live between
+a comparison and its branch; PR57660.ll is regenerated.
+---
+ .../lib/Target/M68k/M68kCollapseMOVEMPass.cpp | 39 +++++++--
+ llvm/test/CodeGen/M68k/PR57660.ll             | 22 ++---
+ llvm/test/CodeGen/M68k/demote-movem-word.mir  | 80 +++++++++++++++++++
+ 3 files changed, 124 insertions(+), 17 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/demote-movem-word.mir
+
+diff --git a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+index 4442763d9..7ff0eb311 100644
+--- a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
++++ b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+@@ -345,8 +345,10 @@ public:
+   }
+ 
+   bool demote(MachineBasicBlock &MBB, MachineInstr &MI) {
+-    bool Load = MI.getOpcode() == M68k::MOVM32mp;
+-    if (!Load && MI.getOpcode() != M68k::MOVM32pm)
++    unsigned Opcode = MI.getOpcode();
++    bool Load = Opcode == M68k::MOVM32mp || Opcode == M68k::MOVM16mp;
++    bool Word = Opcode == M68k::MOVM16mp || Opcode == M68k::MOVM16pm;
++    if (!Load && Opcode != M68k::MOVM32pm && Opcode != M68k::MOVM16pm)
+       return false;
+     unsigned Mask = MI.getOperand(Load ? 0 : 2).getImm();
+     if (!llvm::has_single_bit(Mask))
+@@ -359,23 +361,48 @@ public:
+     bool ToAddress = Load && M68k::AR32RegClass.contains(Reg);
+     if (!ToAddress && !flagsDeadFrom(MBB, std::next(MI.getIterator()), 2))
+       return false;
++    // A MOVEM.W spills the low word of a byte or word register and reloads
++    // it sign-extended to the whole register, of which the byte or the word
++    // is read. MOVE.W moves the same word; into an address register, MOVEA.W
++    // sign-extends as MOVEM.W does.
++    Register Narrow;
++    if (Word) {
++      for (const MachineOperand &MO : MI.implicit_operands())
++        if (MO.isReg() && MO.getReg() != M68k::CCR &&
++            TRI->regsOverlap(MO.getReg(), Reg))
++          Narrow = MO.getReg();
++      if (!Narrow)
++        return false;
++      Reg = TRI->getSubReg(Reg, M68k::MxSubRegIndex16Lo);
++    }
+     DebugLoc DL = MI.getDebugLoc();
+     MachineInstrBuilder MIB;
+     if (Load)
+-      MIB = BuildMI(MBB, MI, DL, TII->get(M68k::MOV32rp), Reg)
++      MIB = BuildMI(MBB, MI, DL, TII->get(Word ? M68k::MOV16rp : M68k::MOV32rp),
++                    Reg)
+                 .addImm(Offset)
+                 .addReg(Base);
++    else if (Word && Narrow != Reg)
++      // The spill of a byte register: the word around it is moved, of which
++      // only the byte is defined.
++      MIB = BuildMI(MBB, MI, DL, TII->get(M68k::MOV16pr))
++                .addImm(Offset)
++                .addReg(Base)
++                .addReg(Reg, RegState::Undef)
++                .addReg(Narrow, RegState::Implicit);
+     else
+-      MIB = BuildMI(MBB, MI, DL, TII->get(M68k::MOV32pr))
++      MIB = BuildMI(MBB, MI, DL, TII->get(Word ? M68k::MOV16pr : M68k::MOV32pr))
+                 .addImm(Offset)
+                 .addReg(Base)
+                 .addReg(Reg);
+     // The implicit CCR def of a MOVE: dead, as checked above. MOVEA writes
+     // no flag: drop it, or CCR would look clobbered before a branch.
++    int CCRIdx = MIB->findRegisterDefOperandIdx(M68k::CCR, TRI);
++    assert(CCRIdx >= 0 && "A MOVE writes CCR");
+     if (ToAddress)
+-      MIB->removeOperand(MIB->getNumOperands() - 1);
++      MIB->removeOperand(CCRIdx);
+     else
+-      MIB->getOperand(MIB->getNumOperands() - 1).setIsDead();
++      MIB->getOperand(CCRIdx).setIsDead();
+     MIB.cloneMemRefs(MI);
+     MI.eraseFromParent();
+     return true;
+diff --git a/llvm/test/CodeGen/M68k/PR57660.ll b/llvm/test/CodeGen/M68k/PR57660.ll
+index fd3a047f1..72472c85b 100644
+--- a/llvm/test/CodeGen/M68k/PR57660.ll
++++ b/llvm/test/CodeGen/M68k/PR57660.ll
+@@ -8,10 +8,10 @@ define dso_local void @foo1() {
+ ; CHECK-NEXT:    suba.l #2, %sp
+ ; CHECK-NEXT:    .cfi_def_cfa_offset -6
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    movem.w %d0, (0,%sp)
++; CHECK-NEXT:    move.w %d0, (0,%sp)
+ ; CHECK-NEXT:  .LBB0_1: ; %do.body
+ ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
+-; CHECK-NEXT:    movem.w (0,%sp), %d0
++; CHECK-NEXT:    move.w (0,%sp), %d0
+ ; CHECK-NEXT:    tst.b %d0
+ ; CHECK-NEXT:    bne .LBB0_1
+ ; CHECK-NEXT:  ; %bb.2: ; %do.end
+@@ -39,24 +39,24 @@ define i32 @foo2(ptr noundef %0) {
+ ; CHECK-NEXT:    .cfi_def_cfa_offset -8
+ ; CHECK-NEXT:    move.l (8,%sp), %a0
+ ; CHECK-NEXT:    move.b (%a0), %d0
+-; CHECK-NEXT:    movem.w %d0, (0,%sp)
++; CHECK-NEXT:    move.w %d0, (0,%sp)
+ ; CHECK-NEXT:    and.b #1, %d0
+-; CHECK-NEXT:    movem.w %d0, (2,%sp)
++; CHECK-NEXT:    move.w %d0, (2,%sp)
+ ; CHECK-NEXT:    cmpi.b #1, %d0
+ ; CHECK-NEXT:    bgt .LBB1_2
+ ; CHECK-NEXT:  ; %bb.1: ; %if
+-; CHECK-NEXT:    movem.w (2,%sp), %d0
+-; CHECK-NEXT:    movem.w (0,%sp), %d1
++; CHECK-NEXT:    move.w (2,%sp), %d0
++; CHECK-NEXT:    move.w (0,%sp), %d1
+ ; CHECK-NEXT:    add.b %d1, %d0
+ ; CHECK-NEXT:    bra .LBB1_3
+ ; CHECK-NEXT:  .LBB1_2: ; %else
+-; CHECK-NEXT:    movem.w (2,%sp), %d1
+-; CHECK-NEXT:    movem.w (0,%sp), %d0
++; CHECK-NEXT:    move.w (2,%sp), %d1
++; CHECK-NEXT:    move.w (0,%sp), %d0
+ ; CHECK-NEXT:    sub.b %d1, %d0
+-; CHECK-NEXT:    movem.w %d0, (0,%sp)
++; CHECK-NEXT:    move.w %d0, (0,%sp)
+ ; CHECK-NEXT:  .LBB1_3: ; %cont
+-; CHECK-NEXT:    movem.w %d0, (2,%sp)
+-; CHECK-NEXT:    movem.w (2,%sp), %d0
++; CHECK-NEXT:    move.w %d0, (2,%sp)
++; CHECK-NEXT:    move.w (2,%sp), %d0
+ ; CHECK-NEXT:    ext.w %d0
+ ; CHECK-NEXT:    ext.l %d0
+ ; CHECK-NEXT:    adda.l #4, %sp
+diff --git a/llvm/test/CodeGen/M68k/demote-movem-word.mir b/llvm/test/CodeGen/M68k/demote-movem-word.mir
+new file mode 100644
+index 000000000..42b4054b2
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/demote-movem-word.mir
+@@ -0,0 +1,80 @@
++# RUN: llc -mtriple=m68k -mcpu=M68020 -run-pass=m68k-demote-movem -verify-machineinstrs -o - %s | FileCheck %s
++
++# The spills and reloads of a byte or word register are MOVEM.W of one
++# register. Where the flags are dead the demoter makes them MOVE.W, which
++# moves the same word: a reload into an address register is MOVEA.W, which
++# sign-extends as MOVEM.W does and writes no flag.
++
++---
++# A word spilled and reloaded, the flags written again before they are read.
++# CHECK-LABEL: name: word_flags_dead
++# CHECK:      MOV16pr 4, $sp, $wd2, implicit-def dead $ccr
++# CHECK-NEXT: $wd3 = MOV16rp 8, $sp, implicit-def dead $ccr
++# CHECK-NEXT: CMP32dr
++name: word_flags_dead
++tracksRegLiveness: true
++body: |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $d0, $d1, $wd2
++
++    MOVM16pm 4, $sp, 4, implicit $wd2
++    MOVM16mp 8, 8, $sp, implicit-def $wd3
++    CMP32dr $d0, $d1, implicit-def $ccr
++    Beq8 %bb.2, implicit $ccr
++
++  bb.1:
++    RET 0
++
++  bb.2:
++    RET 0
++...
++---
++# A byte register: the word around it is stored, its upper byte undefined.
++# CHECK-LABEL: name: byte_spill
++# CHECK:      MOV16pr 6, $sp, undef $wd2, implicit-def dead $ccr, implicit $bd2
++# CHECK-NEXT: $wd2 = MOV16rp 6, $sp, implicit-def dead $ccr
++name: byte_spill
++tracksRegLiveness: true
++body: |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $d0, $d1, $bd2
++
++    MOVM16pm 6, $sp, 4, implicit $bd2
++    MOVM16mp 4, 6, $sp, implicit-def $bd2
++    CMP32dr $d0, $d1, implicit-def $ccr
++    Beq8 %bb.2, implicit $ccr
++
++  bb.1:
++    RET 0
++
++  bb.2:
++    RET 0
++...
++---
++# Between a comparison and its branch a word reload into a data register
++# stays MOVEM.W; into an address register it becomes MOVEA.W.
++# CHECK-LABEL: name: word_flags_live
++# CHECK:      CMP32dr
++# CHECK-NEXT: MOVM16mp 8, 8, $sp
++# CHECK-NEXT: $wa2 = MOV16rp 12, $sp{{$}}
++# CHECK-NEXT: Beq8
++name: word_flags_live
++tracksRegLiveness: true
++body: |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $d0, $d1
++
++    CMP32dr $d0, $d1, implicit-def $ccr
++    MOVM16mp 8, 8, $sp, implicit-def $wd3
++    MOVM16mp 1024, 12, $sp, implicit-def $wa2
++    Beq8 %bb.2, implicit $ccr
++
++  bb.1:
++    RET 0
++
++  bb.2:
++    RET 0
++...
+-- 
+2.54.0 (Apple Git-157)
+

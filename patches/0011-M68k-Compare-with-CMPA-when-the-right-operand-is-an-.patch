@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Mon, 21 Dec 2026 00:04:23 +0100
+Subject: [PATCH] [M68k] Compare with CMPA when the right operand is an address
+
+A comparison of two registers was CMP32dr, which wants a data register
+on the right. A pointer compared with the end of its loop, the usual
+shape of a copy, was copied to a data register for each comparison and
+back, three instructions around a CMP where CMPA takes one:
+
+  move.l %a1, %d1 / addq.l #4, %d1 / cmp.l %d0, %d1 / move.l %d1, %a1
+
+Add CMPA.L, An - <ea> with all the flags as CMP.L and X left alone, and
+select a comparison of two 32-bit registers as the pseudo CMP32xr, with
+any register on both sides. After register allocation it becomes CMP.L
+if the right register is a data register and CMPA.L if it is an address
+register. Its pattern is above CMP32dr and below the immediate forms.
+
+cmp-without-sub.ll now keeps the loop pointer in its address register;
+MxQuick.s has the encodings, checked against GNU as.
+---
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td    | 18 ++++++++++++++++++
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp         |  8 ++++++++
+ .../CodeGen/M68k/Control/cmp-without-sub.ll    | 15 ++++++---------
+ llvm/test/MC/M68k/Arith/Classes/MxQuick.s      |  8 ++++++++
+ 4 files changed, 40 insertions(+), 9 deletions(-)
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 2d29ea181..6cf6cc0a9 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -1221,3 +1221,21 @@ foreach S = [8, 16, 32] in {
+   def : Pat<(MxCmp (!cast<ValueType>("i"#S) 0), !cast<ValueType>("i"#S):$reg),
+             (!cast<Instruction>("TST"#S#"d") !cast<MxOperand>("MxDRD"#S):$reg)>;
+ }
++
++/// CMPA.L compares with an address register: the flags of An - <ea>, all of
++/// them, like CMP.L. A comparison of two 32-bit registers is selected as
++/// CMP32xr, which takes either kind on both sides, and becomes CMP.L or CMPA.L
++/// after register allocation: a pointer compared with the end of its loop can
++/// stay in an address register.
++let Defs = [CCR] in {
++def CMPA32r : MxInst<(outs), (ins MxXRD32:$lhs, MxARD32:$rhs),
++                     "cmpa.l\t$lhs, $rhs", []> {
++  let Inst = (descend 0b1011, (operand "$rhs", 3), /*OPMODE*/0b111,
++                      /*MODE without last bit*/0b00, (operand "$lhs", 4));
++}
++
++// Above CMP32dr, which takes the same operands, and below the immediate forms.
++let AddedComplexity = 1 in
++def CMP32xr : MxPseudo<(outs), (ins MxXRD32:$lhs, MxXRD32:$rhs),
++                       [(set CCR, (MxCmp i32:$lhs, i32:$rhs))]>;
++} // Defs = [CCR]
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 3141e7fd6..7a61ff872 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -627,6 +627,14 @@ bool M68kInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+   case M68k::POP32r:
+     return ExpandPUSH_POP(MIB, get(M68k::MOV32ro), false);
+ 
++  // CMP.L for a data register on the right, CMPA.L for an address one.
++  case M68k::CMP32xr: {
++    Register RHS = MI.getOperand(1).getReg();
++    MI.setDesc(get(M68k::DR32RegClass.contains(RHS) ? M68k::CMP32dr
++                                                     : M68k::CMPA32r));
++    return true;
++  }
++
+   // SETCS_C is 0 or -1 from the carry. SUBX would read X, but CMP, TST and
+   // BTST, the usual producers of the flags here, leave X alone: SUBX then
+   // reads whatever carry an earlier ADD, SUB or shift left behind. SCS reads
+diff --git a/llvm/test/CodeGen/M68k/Control/cmp-without-sub.ll b/llvm/test/CodeGen/M68k/Control/cmp-without-sub.ll
+index aedb85dc5..25c6a4d92 100644
+--- a/llvm/test/CodeGen/M68k/Control/cmp-without-sub.ll
++++ b/llvm/test/CodeGen/M68k/Control/cmp-without-sub.ll
+@@ -92,21 +92,18 @@ define void @until_end(ptr %d, ptr %s, ptr %end) {
+ ; CHECK-LABEL: until_end:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  ; %bb.0: ; %entry
+-; CHECK-NEXT:    move.l (8,%sp), %d1
++; CHECK-NEXT:    move.l (8,%sp), %a0
+ ; CHECK-NEXT:    move.l (12,%sp), %d0
+-; CHECK-NEXT:    cmp.l %d0, %d1
++; CHECK-NEXT:    cmpa.l %d0, %a0
+ ; CHECK-NEXT:    beq .LBB4_3
+ ; CHECK-NEXT:  ; %bb.1: ; %loop.preheader
+-; CHECK-NEXT:    move.l (4,%sp), %a0
+-; CHECK-NEXT:    move.l %d1, %a1
++; CHECK-NEXT:    move.l (4,%sp), %a1
+ ; CHECK-NEXT:  .LBB4_2: ; %loop
+ ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
+-; CHECK-NEXT:    move.l (%a1), (%a0)
++; CHECK-NEXT:    move.l (%a0), (%a1)
++; CHECK-NEXT:    addq.l #4, %a1
+ ; CHECK-NEXT:    addq.l #4, %a0
+-; CHECK-NEXT:    move.l %a1, %d1
+-; CHECK-NEXT:    addq.l #4, %d1
+-; CHECK-NEXT:    cmp.l %d0, %d1
+-; CHECK-NEXT:    move.l %d1, %a1
++; CHECK-NEXT:    cmpa.l %d0, %a0
+ ; CHECK-NEXT:    bne .LBB4_2
+ ; CHECK-NEXT:  .LBB4_3: ; %out
+ ; CHECK-NEXT:    rts
+diff --git a/llvm/test/MC/M68k/Arith/Classes/MxQuick.s b/llvm/test/MC/M68k/Arith/Classes/MxQuick.s
+index 41a6402c0..d2c831040 100644
+--- a/llvm/test/MC/M68k/Arith/Classes/MxQuick.s
++++ b/llvm/test/MC/M68k/Arith/Classes/MxQuick.s
+@@ -36,3 +36,11 @@ tst.w	%d5
+ ; CHECK:      tst.l  %d7
+ ; CHECK-SAME: encoding: [0x4a,0x87]
+ tst.l	%d7
++
++; CMPA.L: An in bits 11-9, opmode 111, the source with its D/A bit.
++; CHECK:      cmpa.l  %d2, %a2
++; CHECK-SAME: encoding: [0xb5,0xc2]
++cmpa.l	%d2, %a2
++; CHECK:      cmpa.l  %a1, %a0
++; CHECK-SAME: encoding: [0xb1,0xc9]
++cmpa.l	%a1, %a0
+-- 
+2.54.0 (Apple Git-157)
+

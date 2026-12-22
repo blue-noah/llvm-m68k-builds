@@ -1,0 +1,236 @@
+From 559f200a435ea22d38198f953bf38785b8d41cb9 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Tue, 15 Dec 2026 10:34:48 +0100
+Subject: [PATCH] [M68k] Read the carry with scs, not subx, for SETCC_CARRY
+
+LowerSELECT turns (select (x == 0), y, -1) and its mirror into an OR or
+AND with (setcc_carry (cmp x, 1)), as on X86, and SETCS_C expanded to
+subx d,d. SUBX reads X, but CMP, CMPI and TST leave X alone: the mask
+came from whatever an earlier ADD, SUB, NEG or shift had left in X.
+Rust's u32::try_from(u64).unwrap_or(u32::MAX) returned u32::MAX for small
+values after a 64-bit addition.
+
+Expand SETCS_C to scs plus ext, which read C, keep it on data registers,
+and drop the patterns that folded it into addx and subx, which read X
+for the same reason.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ llvm/lib/Target/M68k/M68kInstrControl.td      | 27 ++----
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        | 46 +++++-----
+ .../M68k/Control/setcc-carry-after-cmp.ll     | 85 +++++++++++++++++++
+ 3 files changed, 112 insertions(+), 46 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Control/setcc-carry-after-cmp.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index b22b3a3ba..1e86390fb 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -356,7 +356,8 @@ def RET : MxPseudo<(outs), (ins i32imm:$adj, variable_ops),
+ // SETCC_C Patterns
+ //===----------------------------------------------------------------------===//
+ 
+-// Use subx to materialize carry bit.
++// Materialize the carry bit as 0 or -1. They expand to scs and ext, not to
++// subx: CMP, TST and BTST do not write X, which subx reads.
+ let Uses = [CCR], Defs = [CCR], isPseudo = 1 in {
+ // FIXME These are pseudo ops that should be replaced with Pat<> patterns.
+ // However, Pat<> can't replicate the destination reg into the inputs of the
+@@ -365,8 +366,8 @@ def SETCS_C8d : MxPseudo<(outs MxDRD8:$dst), (ins),
+                          [(set MxDRD8:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
+ def SETCS_C16d : MxPseudo<(outs MxDRD16:$dst), (ins),
+                           [(set MxDRD16:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
+-def SETCS_C32d : MxPseudo<(outs MxXRD32:$dst), (ins),
+-                          [(set MxXRD32:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
++def SETCS_C32d : MxPseudo<(outs MxDRD32:$dst), (ins),
++                          [(set MxDRD32:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
+ } // Uses = [CCR], Defs = [CCR], isPseudo = 1
+ 
+ 
+@@ -382,23 +383,9 @@ def : Pat<(i32 (sext (i8 (MxSetCC_C MxCONDcs, CCR)))), (SETCS_C32d)>;
+ // and, we might as well just match it as a setb.
+ def : Pat<(and (i8 (MxSetCC_C MxCONDcs, CCR)), 1), (SETd8cs)>;
+ 
+-// (add OP, SETB) -> (addx OP, (move 0))
+-def : Pat<(add (and (i8 (MxSetCC_C MxCONDcs, CCR)), 1), MxDRD8:$op),
+-          (ADDX8dd MxDRD8:$op, (MOV8di 0))>;
+-def : Pat<(add (and (i32 (MxSetCC_C MxCONDcs, CCR)), 1), MxXRD32:$op),
+-          (ADDX32dd MxDRD32:$op, (MOV32ri 0))>;
+-
+-// (sub OP, SETB) -> (subx OP, (move 0))
+-def : Pat<(sub MxDRD8:$op, (and (i8 (MxSetCC_C MxCONDcs, CCR)), 1)),
+-          (SUBX8dd MxDRD8:$op, (MOV8di 0))>;
+-def : Pat<(sub MxXRD32:$op, (and (i32 (MxSetCC_C MxCONDcs, CCR)), 1)),
+-          (SUBX32dd MxDRD32:$op, (MOV32ri 0))>;
+-
+-// (sub OP, SETCC_CARRY) -> (addx OP, (move 0))
+-def : Pat<(sub MxDRD8:$op, (i8 (MxSetCC_C MxCONDcs, CCR))),
+-          (ADDX8dd MxDRD8:$op, (MOV8di 0))>;
+-def : Pat<(sub MxXRD32:$op, (i32 (MxSetCC_C MxCONDcs, CCR))),
+-          (ADDX32dd MxDRD32:$op, (MOV32ri 0))>;
++// No (add OP, SETB) -> (addx OP, 0) and (sub OP, SETB) -> (subx OP, 0): ADDX
++// and SUBX read X, and the carry here usually comes from CMP, which leaves X
++// alone.
+ 
+ //===------------===//
+ // Trap / Breakpoint
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 10bce4576..3141e7fd6 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -610,28 +610,6 @@ bool M68kInstrInfo::ExpandMOVEM(MachineInstrBuilder &MIB,
+   return true;
+ }
+ 
+-/// Expand a single-def pseudo instruction to a two-addr
+-/// instruction with two undef reads of the register being defined.
+-/// This is used for mapping:
+-///   %d0 = SETCS_C32d
+-/// to:
+-///   %d0 = SUBX32dd %d0<undef>, %d0<undef>
+-///
+-static bool Expand2AddrUndef(MachineInstrBuilder &MIB,
+-                             const MCInstrDesc &Desc) {
+-  assert(Desc.getNumOperands() == 3 && "Expected two-addr instruction.");
+-  Register Reg = MIB->getOperand(0).getReg();
+-  MIB->setDesc(Desc);
+-
+-  // MachineInstr::addOperand() will insert explicit operands before any
+-  // implicit operands.
+-  MIB.addReg(Reg, RegState::Undef).addReg(Reg, RegState::Undef);
+-  // But we don't trust that.
+-  assert(MIB->getOperand(1).getReg() == Reg &&
+-         MIB->getOperand(2).getReg() == Reg && "Misplaced operand");
+-  return true;
+-}
+-
+ bool M68kInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+   MachineInstrBuilder MIB(*MI.getParent()->getParent(), MI);
+   switch (MI.getOpcode()) {
+@@ -649,12 +627,28 @@ bool M68kInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+   case M68k::POP32r:
+     return ExpandPUSH_POP(MIB, get(M68k::MOV32ro), false);
+ 
++  // SETCS_C is 0 or -1 from the carry. SUBX would read X, but CMP, TST and
++  // BTST, the usual producers of the flags here, leave X alone: SUBX then
++  // reads whatever carry an earlier ADD, SUB or shift left behind. SCS reads
++  // C, and EXT widens the byte.
+   case M68k::SETCS_C8d:
+-    return Expand2AddrUndef(MIB, get(M68k::SUBX8dd));
+   case M68k::SETCS_C16d:
+-    return Expand2AddrUndef(MIB, get(M68k::SUBX16dd));
+-  case M68k::SETCS_C32d:
+-    return Expand2AddrUndef(MIB, get(M68k::SUBX32dd));
++  case M68k::SETCS_C32d: {
++    MVT To = MI.getOpcode() == M68k::SETCS_C8d    ? MVT::i8
++             : MI.getOpcode() == M68k::SETCS_C16d ? MVT::i16
++                                                  : MVT::i32;
++    MachineBasicBlock &MBB = *MI.getParent();
++    DebugLoc DL = MI.getDebugLoc();
++    Register Reg = MI.getOperand(0).getReg();
++    Register Byte =
++        To == MVT::i8 ? Reg : Register(RI.getSubReg(Reg, M68k::MxSubRegIndex8Lo));
++    assert(Byte && "SETCS_C needs a data register");
++    BuildMI(MBB, MI, DL, get(M68k::SETd8cs), Byte);
++    if (To != MVT::i8)
++      AddSExt(MBB, MI, DL, Reg, MVT::i8, To);
++    MI.eraseFromParent();
++    return true;
++  }
+   }
+   return false;
+ }
+diff --git a/llvm/test/CodeGen/M68k/Control/setcc-carry-after-cmp.ll b/llvm/test/CodeGen/M68k/Control/setcc-carry-after-cmp.ll
+new file mode 100644
+index 000000000..909bb6994
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Control/setcc-carry-after-cmp.ll
+@@ -0,0 +1,85 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68030 -verify-machineinstrs | FileCheck %s
++
++; Reduced from Rust's u32::try_from(u64).unwrap_or(u32::MAX): LowerSELECT turns
++; (select (x == 0), y, -1) into (or y, (setcc_carry (cmp x, 1))). SETCC_CARRY
++; became subx d,d, which reads X; but CMP leaves X alone, so the mask came from
++; whatever an earlier ADD, SUB or shift had left in X. It must read C.
++
++define i32 @low_or_max(i64 %x) {
++; CHECK-LABEL: low_or_max:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    cmpi.l #1, (4,%sp)
++; CHECK-NEXT:    scs %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    not.l %d1
++; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    or.l %d1, %d0
++; CHECK-NEXT:    rts
++  %hi = lshr i64 %x, 32
++  %z = icmp eq i64 %hi, 0
++  %lo = trunc i64 %x to i32
++  %r = select i1 %z, i32 %lo, i32 -1
++  ret i32 %r
++}
++
++; The carry of the 64-bit addition is in X when the compare runs.
++define i32 @after_a_carry(i64 %a, i64 %b, i32 %y) {
++; CHECK-LABEL: after_a_carry:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    suba.l #4, %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    movem.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    move.l (16,%sp), %d1
++; CHECK-NEXT:    move.l (12,%sp), %d2
++; CHECK-NEXT:    add.l (20,%sp), %d2
++; CHECK-NEXT:    addx.l %d0, %d1
++; CHECK-NEXT:    cmpi.l #1, %d1
++; CHECK-NEXT:    scs %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    not.l %d1
++; CHECK-NEXT:    move.l (24,%sp), %d0
++; CHECK-NEXT:    or.l %d1, %d0
++; CHECK-NEXT:    movem.l (0,%sp), %d2 ; 8-byte Folded Reload
++; CHECK-NEXT:    adda.l #4, %sp
++; CHECK-NEXT:    rts
++  %s = add i64 %a, %b
++  %hi = lshr i64 %s, 32
++  %z = icmp eq i64 %hi, 0
++  %r = select i1 %z, i32 %y, i32 -1
++  ret i32 %r
++}
++
++define i16 @max_if_zero_16(i16 %x, i16 %y) {
++; CHECK-LABEL: max_if_zero_16:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    cmpi.w #1, (6,%sp)
++; CHECK-NEXT:    scs %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    or.w %d1, %d0
++; CHECK-NEXT:    rts
++  %z = icmp eq i16 %x, 0
++  %r = select i1 %z, i16 -1, i16 %y
++  ret i16 %r
++}
++
++define i8 @max_if_zero_8(i8 %x, i8 %y) {
++; CHECK-LABEL: max_if_zero_8:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    cmpi.b #1, (7,%sp)
++; CHECK-NEXT:    scs %d1
++; CHECK-NEXT:    move.b (11,%sp), %d0
++; CHECK-NEXT:    or.b %d1, %d0
++; CHECK-NEXT:    rts
++  %z = icmp eq i8 %x, 0
++  %r = select i1 %z, i8 -1, i8 %y
++  ret i8 %r
++}
+-- 
+2.54.0 (Apple Git-157)
+
