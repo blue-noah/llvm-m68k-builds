@@ -1,0 +1,625 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Fri, 1 Jan 2027 22:24:20 +0100
+Subject: [PATCH] [M68k] Use bit fields and operations on the low word
+
+BFEXTU and BFEXTS replace a shift followed by a mask, and a shift by
+more than 8, whose amount needs a register; not on the 68040 and the
+68060, which are slower at them. BFFFO is CTLZ from the 68020.
+
+An AND, OR or EOR of a long with a constant that changes only the low
+word is one of the word, 2 bytes shorter. The long stays in a data
+register, as the copy of a word to an address register changes all of
+it. A zero extension in a long is MOVEQ and a MOVE of the byte or
+word, when the register is not the same.
+
+bit-field.ll, bit-field-encoding.ll and logic-low-word.ll cover it.
+---
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     |  68 ++++++++++-
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  14 +++
+ llvm/lib/Target/M68k/M68kISelLowering.h       |   3 +
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   |  43 +++++++
+ llvm/lib/Target/M68k/M68kInstrBits.td         |  34 ++++++
+ llvm/lib/Target/M68k/M68kInstrData.td         |  10 ++
+ .../test/CodeGen/M68k/Alloc/remat-constant.ll |  47 +++-----
+ .../test/CodeGen/M68k/Arith/logic-low-word.ll |  61 ++++++++++
+ llvm/test/CodeGen/M68k/Arith/shift-by-16.ll   |   8 +-
+ .../CodeGen/M68k/Bits/bit-field-encoding.ll   |  23 ++++
+ llvm/test/CodeGen/M68k/Bits/bit-field.ll      | 110 ++++++++++++++++++
+ llvm/test/CodeGen/M68k/Control/cmp.ll         |   2 +-
+ 12 files changed, 382 insertions(+), 41 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Arith/logic-low-word.ll
+ create mode 100644 llvm/test/CodeGen/M68k/Bits/bit-field-encoding.ll
+ create mode 100644 llvm/test/CodeGen/M68k/Bits/bit-field.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 5b1cf9b2a..16ddc646f 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -368,6 +368,7 @@ static bool onlyZeroOrSignFlagUses(SDValue Flags) {
+   SDValue getLowWord(SDValue N);
+   bool selectWordMultiply(SDNode *Node);
+   bool selectWordDivision(SDNode *Node);
++  bool selectBitField(SDNode *Node);
+ 
+   bool SelectARI(SDNode *Parent, SDValue N, SDValue &Base);
+   bool SelectARIPI(SDNode *Parent, SDValue N, SDValue &Base);
+@@ -966,15 +967,67 @@ bool M68kDAGToDAGISel::selectWordDivision(SDNode *Node) {
+   if (SDValue Quotient(Node, 0); !Quotient.use_empty())
+     ReplaceUses(Quotient, ExtendLow(Both));
+   if (Opcode == ISD::SDIVREM || Opcode == ISD::UDIVREM)
+-    if (SDValue Remainder(Node, 1); !Remainder.use_empty())
++    if (SDValue Remainder(Node, 1); !Remainder.use_empty()) {
++      auto Swap = [&](SDValue V) {
++        return SDValue(
++            CurDAG->getMachineNode(M68k::SWAP32d, DL, MVT::i32, V), 0);
++      };
+       ReplaceUses(Remainder,
+-                  ExtendLow(SDValue(CurDAG->getMachineNode(M68k::SWAP32d, DL,
+-                                                           MVT::i32, Both),
+-                                    0)));
++                  Signed ? ExtendLow(Swap(Both))
++                         : Swap(SDValue(CurDAG->getMachineNode(
++                                            M68k::CLR16d32, DL, MVT::i32, Both),
++                                        0)));
++    }
+   CurDAG->RemoveDeadNode(Node);
+   return true;
+ }
+ 
++/// A shift by more than 8, whose amount would need a register, and a shift with
++/// a mask are one BFEXTU or BFEXTS. SWAP is better for 16, and the 68040 and the
++/// 68060 run bit fields slower than shifts.
++bool M68kDAGToDAGISel::selectBitField(SDNode *Node) {
++  if (Node->getValueType(0) != MVT::i32 || !Subtarget->atLeastM68020() ||
++      Subtarget->atLeastM68040())
++    return false;
++  SDValue Src = Node->getOperand(0);
++  auto *C = dyn_cast<ConstantSDNode>(Node->getOperand(1));
++  if (!C)
++    return false;
++  unsigned Opcode = Node->getOpcode();
++  unsigned Shift = 0, Width;
++  if (Opcode == ISD::AND) {
++    uint32_t Mask = C->getZExtValue();
++    if (!isMask_32(Mask))
++      return false;
++    Width = llvm::countr_one(Mask);
++    if (Src.getOpcode() == ISD::SRL && Src.hasOneUse() &&
++        isa<ConstantSDNode>(Src.getOperand(1))) {
++      Shift = Src.getConstantOperandVal(1);
++      Src = Src.getOperand(0);
++      if (Shift >= 32)
++        return false;
++      Width = std::min(Width, 32 - Shift);
++      if (Shift == 16 && Width == 16)
++        return false;
++    } else if (Width < 8 || Width == 8 || Width == 16) {
++      // MOVEQ and AND, or MOVEQ and a MOVE of the byte or the word.
++      return false;
++    }
++  } else {
++    Shift = C->getZExtValue();
++    if (Shift <= 8 || Shift == 16 || Shift >= 32)
++      return false;
++    Width = 32 - Shift;
++  }
++  SDLoc DL(Node);
++  ReplaceNode(Node, CurDAG->getMachineNode(
++                        Opcode == ISD::SRA ? M68k::BFEXTS32dd
++                                           : M68k::BFEXTU32dd,
++                        DL, MVT::i32, Src, getI32Imm(32 - Shift - Width, DL),
++                        getI32Imm(Width, DL)));
++  return true;
++}
++
+ /// The division that gives a remainder gives the quotient too: a division of
+ /// the same values beside it goes.
+ void M68kDAGToDAGISel::PreprocessISelDAG() {
+@@ -1022,6 +1075,13 @@ void M68kDAGToDAGISel::Select(SDNode *Node) {
+     ReplaceNode(Node, getGlobalBaseReg());
+     return;
+ 
++  case ISD::AND:
++  case ISD::SRA:
++  case ISD::SRL:
++    if (selectBitField(Node))
++      return;
++    break;
++
+   case ISD::MUL:
+     if (selectWordMultiply(Node))
+       return;
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 61662f4d3..02603f093 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -104,6 +104,9 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+       setOperationAction({ISD::MULHS, ISD::MULHU}, MVT::i32, Expand);
+       setTargetDAGCombine(ISD::MUL);
+     }
++    // As longs: the selection takes DIVU when the values are known to fit.
++    setOperationAction({ISD::UDIVREM, ISD::SDIVREM}, MVT::i16, Expand);
++    setOperationAction({ISD::UDIV, ISD::UREM}, MVT::i16, Promote);
+   }
+ 
+   for (auto OP : {ISD::UMUL_LOHI, ISD::SMUL_LOHI}) {
+@@ -154,6 +157,13 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+     setOperationAction(ISD::CTPOP, VT, Expand);
+   }
+ 
++  // BFFFO
++  if (Subtarget.atLeastM68020()) {
++    setOperationAction(ISD::CTLZ, MVT::i32, Legal);
++    setOperationAction({ISD::CTLZ, ISD::CTLZ_ZERO_POISON}, {MVT::i8, MVT::i16},
++                       Promote);
++  }
++
+   setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
+   setOperationAction(ISD::JumpTable, MVT::i32, Custom);
+   setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
+@@ -1539,6 +1549,10 @@ SDValue M68kTargetLowering::LowerGlobalTLSAddress(SDValue Op,
+   llvm_unreachable("Unexpected TLS access model type");
+ }
+ 
++bool M68kTargetLowering::isCheapToSpeculateCtlz(Type *Ty) const {
++  return Subtarget.atLeastM68020() && Ty->getScalarSizeInBits() <= 32;
++}
++
+ /// The 68000 and the 68010 trap on a word or a long at an odd address. From the
+ /// 68020 it only takes one more access to the bus, less than the bytes one at a
+ /// time.
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index cbfffc183..ad7f027dc 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -225,6 +225,9 @@ private:
+   SDValue LowerTLSInitialExec(GlobalAddressSDNode *GA, SelectionDAG &DAG) const;
+   SDValue LowerTLSLocalExec(GlobalAddressSDNode *GA, SelectionDAG &DAG) const;
+ 
++  /// BFFFO finds the 32 that CTLZ wants for zero.
++  bool isCheapToSpeculateCtlz(Type *Ty) const override;
++
+   bool allowsMisalignedMemoryAccesses(EVT VT, unsigned AddrSpace,
+                                       Align Alignment,
+                                       MachineMemOperand::Flags Flags,
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 1f781b63c..6901936b2 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -1376,3 +1376,46 @@ def : Pat<(shl i8:$src, (i8 1)), (ADD8dd MxDRD8:$src, MxDRD8:$src)>;
+ def : Pat<(shl i16:$src, (i16 1)), (ADD16dd MxDRD16:$src, MxDRD16:$src)>;
+ def : Pat<(shl i32:$src, (i32 1)), (ADD32dd MxDRD32:$src, MxDRD32:$src)>;
+ }
++
++//===----------------------------------------------------------------------===//
++// AND, OR and EOR of the low word of a long
++//===----------------------------------------------------------------------===//
++
++/// A long immediate that leaves the high word alone: 4 bytes instead of 6. The
++/// long stays in a data register: a write to the low word of an address
++/// register would change the high one too. MOVEQ takes the small immediates.
++let Defs = [CCR], Constraints = "$src = $dst", isCodeGenOnly = 1 in
++class MxLowWord_DI<string MN, bits<4> CMD>
++    : MxInst<(outs MxDRD32:$dst), (ins MxDRD32:$src, Mxi16imm:$opd),
++             MN#".w\t$opd, $dst", []> {
++  let Inst = (ascend
++    (descend 0b0000, CMD, MxEncSize16.Value, /*MODE*/0b000,
++             /*REGISTER*/(operand "$dst", 3)),
++    MxEncAddrMode_i<"opd", 16>.Supplement
++  );
++}
++def AND16d32i : MxLowWord_DI<"andi", 0x2>;
++def OR16d32i  : MxLowWord_DI<"ori",  0x0>;
++def XOR16d32i : MxLowWord_DI<"eori", 0xA>;
++
++def MxImmLowWordOnes : PatLeaf<(i32 imm), [{
++  return uint32_t(N->getZExtValue()) >> 16 == 0xFFFF &&
++         !isInt<8>(N->getSExtValue()) && (N->getZExtValue() & 0xFFFF) != 0;
++}]>;
++def MxImmLowWordZeros : PatLeaf<(i32 imm), [{
++  return uint32_t(N->getZExtValue()) >> 16 == 0 &&
++         !isInt<8>(N->getSExtValue());
++}]>;
++def MxImmLowWord : SDNodeXForm<imm, [{
++  return CurDAG->getSignedTargetConstant(int16_t(N->getZExtValue()), SDLoc(N),
++                                         MVT::i16);
++}]>;
++
++let AddedComplexity = 10 in {
++def : Pat<(and i32:$src, MxImmLowWordOnes:$opd),
++          (AND16d32i $src, (MxImmLowWord imm:$opd))>;
++def : Pat<(or i32:$src, MxImmLowWordZeros:$opd),
++          (OR16d32i $src, (MxImmLowWord imm:$opd))>;
++def : Pat<(xor i32:$src, MxImmLowWordZeros:$opd),
++          (XOR16d32i $src, (MxImmLowWord imm:$opd))>;
++}
+diff --git a/llvm/lib/Target/M68k/M68kInstrBits.td b/llvm/lib/Target/M68k/M68kInstrBits.td
+index 55c95e467..85aabc4b7 100644
+--- a/llvm/lib/Target/M68k/M68kInstrBits.td
++++ b/llvm/lib/Target/M68k/M68kInstrBits.td
+@@ -161,3 +161,37 @@ defm : MxBITPatM<BTST8pd, BTST8pi, MxBtst,
+                  MxType8d, MxType8.POp, MxType8.PPat>;
+ defm : MxBITPatM<BTST8fd, BTST8fi, MxBtst,
+                  MxType8d, MxType8.FOp, MxType8.FPat>;
++
++//===----------------------------------------------------------------------===//
++// Bit fields of a data register
++//===----------------------------------------------------------------------===//
++
++/// BFEXTU and BFEXTS copy a field of a register to the low bits of another,
++/// extended; BFFFO finds the first bit set. Offsets count from the highest bit,
++/// a width of 32 is written 0. 4 bytes, and 8 cycles on the 68020.
++/// ------------------------------------+---------+---------
++///  F  E  D  C  B | A  9  8 | 7  6     | 5  4  3 | 2  1  0
++/// ------------------------------------+---------+---------
++///  1  1  1  0  1 |   OP    | 1  1     |  MODE   |   REG
++/// ---+------------+---+------------------+---+------------
++///  0 | DEST REG   | 0 | OFFSET           | 0 | WIDTH
++/// ---+------------+---+------------------+---+------------
++let Defs = [CCR], Predicates = [AtLeastM68020], isCodeGenOnly = 1 in
++class MxBitField<string MN, bits<3> OP>
++    : MxInst<(outs MxDRD32:$dst),
++             (ins MxDRD32:$src, Mxi32imm:$offset, Mxi32imm:$width),
++             MN#"\t$src\\{$offset:${width}\\}, $dst", []> {
++  let Inst = (ascend
++    (descend 0b11101, OP, 0b11, /*MODE*/0b000, (operand "$src", 3)),
++    (descend 0b0, (operand "$dst", 3), 0b0, (operand "$offset", 5), 0b0,
++             (operand "$width", 5))
++  );
++}
++
++def BFEXTU32dd : MxBitField<"bfextu", 0b001>;
++def BFEXTS32dd : MxBitField<"bfexts", 0b011>;
++def BFFFO32dd  : MxBitField<"bfffo",  0b101>;
++
++// The first bit set of zero is found at 32, as CTLZ wants.
++def : Pat<(ctlz i32:$src), (BFFFO32dd $src, 0, 32)>,
++      Requires<[AtLeastM68020]>;
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 34ca4b150..6d7925b17 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -868,3 +868,13 @@ def FMOVE32fpcs_d : MxFMove_FSYS_R<"d">;
+ def FMOVE32d_fpcs : MxFMove_R_FSYS<"d">;
+ def FMOVE32fpi_a  : MxFMove_FSYS_R<"a">;
+ def FMOVE32a_fpi  : MxFMove_R_FSYS<"a">;
++
++// The low byte or word of a long: MOVEQ #0 and a MOVE, when the register is
++// not the same, against a MOVE and an AND.L.
++let AddedComplexity = 10 in {
++def : Pat<(and i32:$src, 255),
++          (MOVZXd32d8 (EXTRACT_SUBREG (i32 (COPY_TO_REGCLASS $src, DR32)),
++                                      MxSubRegIndex8Lo))>;
++def : Pat<(and i32:$src, 65535),
++          (MOVZXd32d16 (EXTRACT_SUBREG $src, MxSubRegIndex16Lo))>;
++}
+diff --git a/llvm/test/CodeGen/M68k/Alloc/remat-constant.ll b/llvm/test/CodeGen/M68k/Alloc/remat-constant.ll
+index 4955a286f..0ee795165 100644
+--- a/llvm/test/CodeGen/M68k/Alloc/remat-constant.ll
++++ b/llvm/test/CodeGen/M68k/Alloc/remat-constant.ll
+@@ -10,53 +10,40 @@ define i32 @shifts(i32 %n) {
+ ; CHECK-LABEL: shifts:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  ; %bb.0: ; %entry
+-; CHECK-NEXT:    lea (-28,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -32
+-; CHECK-NEXT:    movem.l %d2-%d7, (4,%sp) ; 28-byte Folded Spill
++; CHECK-NEXT:    lea (-12,%sp), %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset -16
++; CHECK-NEXT:    movem.l %d2-%d3, (4,%sp) ; 12-byte Folded Spill
+ ; CHECK-NEXT:    moveq #0, %d2
+-; CHECK-NEXT:    move.l (32,%sp), %d3
+-; CHECK-NEXT:    moveq #13, %d4
+-; CHECK-NEXT:    moveq #14, %d5
+-; CHECK-NEXT:    moveq #15, %d6
++; CHECK-NEXT:    move.l (16,%sp), %d3
+ ; CHECK-NEXT:  .LBB0_1: ; %loop
+ ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
+ ; CHECK-NEXT:    jsr get
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    moveq #9, %d7
+-; CHECK-NEXT:    asr.l %d7, %d1
++; CHECK-NEXT:    bfexts %d0{#0:#23}, %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    moveq #10, %d7
+-; CHECK-NEXT:    asr.l %d7, %d1
++; CHECK-NEXT:    bfexts %d0{#0:#22}, %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    moveq #11, %d7
+-; CHECK-NEXT:    asr.l %d7, %d1
++; CHECK-NEXT:    bfexts %d0{#0:#21}, %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    moveq #12, %d7
+-; CHECK-NEXT:    asr.l %d7, %d1
++; CHECK-NEXT:    bfexts %d0{#0:#20}, %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    asr.l %d4, %d1
++; CHECK-NEXT:    bfexts %d0{#0:#19}, %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    asr.l %d5, %d1
++; CHECK-NEXT:    bfexts %d0{#0:#18}, %d1
++; CHECK-NEXT:    add.l %d1, %d2
++; CHECK-NEXT:    bfexts %d0{#0:#17}, %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+ ; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    asr.l %d6, %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    ext.l %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+-; CHECK-NEXT:    swap %d0
+-; CHECK-NEXT:    ext.l %d0
+-; CHECK-NEXT:    add.l %d0, %d2
+-; CHECK-NEXT:    asr.l #1, %d0
++; CHECK-NEXT:    bfexts %d0{#0:#15}, %d0
+ ; CHECK-NEXT:    add.l %d0, %d2
+ ; CHECK-NEXT:    subq.l #1, %d3
+ ; CHECK-NEXT:    bne .LBB0_1
+ ; CHECK-NEXT:  ; %bb.2: ; %exit
+ ; CHECK-NEXT:    move.l %d2, %d0
+-; CHECK-NEXT:    movem.l (4,%sp), %d2-%d7 ; 28-byte Folded Reload
+-; CHECK-NEXT:    lea (28,%sp), %sp
++; CHECK-NEXT:    movem.l (4,%sp), %d2-%d3 ; 12-byte Folded Reload
++; CHECK-NEXT:    lea (12,%sp), %sp
+ ; CHECK-NEXT:    rts
+ entry:
+   br label %loop
+diff --git a/llvm/test/CodeGen/M68k/Arith/logic-low-word.ll b/llvm/test/CodeGen/M68k/Arith/logic-low-word.ll
+new file mode 100644
+index 000000000..36cb780b7
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Arith/logic-low-word.ll
+@@ -0,0 +1,61 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s
++
++; AND, OR and EOR of a long with a constant that leaves the high word alone are
++; on the low word: 4 bytes instead of 6.
++
++define i32 @and_low(i32 %a) {
++; CHECK-LABEL: and_low:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    andi.w #-4081, %d0
++; CHECK-NEXT:    rts
++  %r = and i32 %a, -4081
++  ret i32 %r
++}
++
++define i32 @or_low(i32 %a) {
++; CHECK-LABEL: or_low:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    ori.w #4352, %d0
++; CHECK-NEXT:    rts
++  %r = or i32 %a, 4352
++  ret i32 %r
++}
++
++define i32 @xor_low(i32 %a) {
++; CHECK-LABEL: xor_low:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    eori.w #4352, %d0
++; CHECK-NEXT:    rts
++  %r = xor i32 %a, 4352
++  ret i32 %r
++}
++
++; MOVEQ loads it.
++define i32 @or_small(i32 %a) {
++; CHECK-LABEL: or_small:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    or.l #64, %d0
++; CHECK-NEXT:    rts
++  %r = or i32 %a, 64
++  ret i32 %r
++}
++
++define i32 @or_high(i32 %a) {
++; CHECK-LABEL: or_high:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    or.l #65536, %d0
++; CHECK-NEXT:    rts
++  %r = or i32 %a, 65536
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/Arith/shift-by-16.ll b/llvm/test/CodeGen/M68k/Arith/shift-by-16.ll
+index 3f3a863b8..26b983771 100644
+--- a/llvm/test/CodeGen/M68k/Arith/shift-by-16.ll
++++ b/llvm/test/CodeGen/M68k/Arith/shift-by-16.ll
+@@ -97,9 +97,7 @@ define i32 @srl17(i32 %a, i32 %b) {
+ ; CHECK-NEXT:  ; %bb.0:
+ ; CHECK-NEXT:    move.l (4,%sp), %d0
+ ; CHECK-NEXT:    add.l (8,%sp), %d0
+-; CHECK-NEXT:    clr.w %d0
+-; CHECK-NEXT:    swap %d0
+-; CHECK-NEXT:    lsr.l #1, %d0
++; CHECK-NEXT:    bfextu %d0{#0:#15}, %d0
+ ; CHECK-NEXT:    rts
+   %x = add i32 %a, %b
+   %r = lshr i32 %x, 17
+@@ -112,9 +110,7 @@ define i32 @sra20(i32 %a, i32 %b) {
+ ; CHECK-NEXT:  ; %bb.0:
+ ; CHECK-NEXT:    move.l (4,%sp), %d0
+ ; CHECK-NEXT:    add.l (8,%sp), %d0
+-; CHECK-NEXT:    swap %d0
+-; CHECK-NEXT:    ext.l %d0
+-; CHECK-NEXT:    asr.l #4, %d0
++; CHECK-NEXT:    bfexts %d0{#0:#12}, %d0
+ ; CHECK-NEXT:    rts
+   %x = add i32 %a, %b
+   %r = ashr i32 %x, 20
+diff --git a/llvm/test/CodeGen/M68k/Bits/bit-field-encoding.ll b/llvm/test/CodeGen/M68k/Bits/bit-field-encoding.ll
+new file mode 100644
+index 000000000..2d606ee07
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Bits/bit-field-encoding.ll
+@@ -0,0 +1,23 @@
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -show-mc-encoding | FileCheck %s
++
++; CHECK-LABEL: field:
++; CHECK: bfextu %d0{#17:#10}, %d0 ; encoding: [0xe9,0xc0,0x04,0x4a]
++define fastcc i32 @field(i32 %a) {
++  %s = lshr i32 %a, 5
++  %r = and i32 %s, 1023
++  ret i32 %r
++}
++
++; CHECK-LABEL: ashr:
++; CHECK: bfexts %d0{#0:#12}, %d0 ; encoding: [0xeb,0xc0,0x00,0x0c]
++define fastcc i32 @ashr(i32 %a) {
++  %r = ashr i32 %a, 20
++  ret i32 %r
++}
++
++; CHECK-LABEL: ctlz:
++; CHECK: bfffo %d0{#0:#32}, %d0 ; encoding: [0xed,0xc0,0x00,0x00]
++define fastcc i32 @ctlz(i32 %a) {
++  %r = call i32 @llvm.ctlz.i32(i32 %a, i1 false)
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/Bits/bit-field.ll b/llvm/test/CodeGen/M68k/Bits/bit-field.ll
+new file mode 100644
+index 000000000..c41a03154
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Bits/bit-field.ll
+@@ -0,0 +1,110 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68020
++; RUN: llc < %s -mtriple=m68k -mcpu=M68040 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68040
++
++; BFEXTU and BFEXTS replace a shift with a mask, and a shift by more than 8,
++; whose amount would need a register; BFFFO counts the leading zeros. The 68040
++; and the 68060 are slower at bit fields, and keep the shifts.
++
++define i32 @field(i32 %a) {
++; M68020-LABEL: field:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    bfextu %d0{#17:#10}, %d0
++; M68020-NEXT:    rts
++;
++; M68040-LABEL: field:
++; M68040:         .cfi_startproc
++; M68040-NEXT:  ; %bb.0:
++; M68040-NEXT:    move.l (4,%sp), %d0
++; M68040-NEXT:    lsr.l #5, %d0
++; M68040-NEXT:    and.l #1023, %d0
++; M68040-NEXT:    rts
++  %s = lshr i32 %a, 5
++  %r = and i32 %s, 1023
++  ret i32 %r
++}
++
++define i32 @low_bits(i32 %a) {
++; M68020-LABEL: low_bits:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    bfextu %d0{#22:#10}, %d0
++; M68020-NEXT:    rts
++;
++; M68040-LABEL: low_bits:
++; M68040:         .cfi_startproc
++; M68040-NEXT:  ; %bb.0:
++; M68040-NEXT:    move.l (4,%sp), %d0
++; M68040-NEXT:    and.l #1023, %d0
++; M68040-NEXT:    rts
++  %r = and i32 %a, 1023
++  ret i32 %r
++}
++
++define i32 @lshr_20(i32 %a) {
++; M68020-LABEL: lshr_20:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    bfextu %d0{#0:#12}, %d0
++; M68020-NEXT:    rts
++;
++; M68040-LABEL: lshr_20:
++; M68040:         .cfi_startproc
++; M68040-NEXT:  ; %bb.0:
++; M68040-NEXT:    move.l (4,%sp), %d0
++; M68040-NEXT:    clr.w %d0
++; M68040-NEXT:    swap %d0
++; M68040-NEXT:    lsr.l #4, %d0
++; M68040-NEXT:    rts
++  %r = lshr i32 %a, 20
++  ret i32 %r
++}
++
++define i32 @ashr_20(i32 %a) {
++; M68020-LABEL: ashr_20:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    bfexts %d0{#0:#12}, %d0
++; M68020-NEXT:    rts
++;
++; M68040-LABEL: ashr_20:
++; M68040:         .cfi_startproc
++; M68040-NEXT:  ; %bb.0:
++; M68040-NEXT:    move.l (4,%sp), %d0
++; M68040-NEXT:    swap %d0
++; M68040-NEXT:    ext.l %d0
++; M68040-NEXT:    asr.l #4, %d0
++; M68040-NEXT:    rts
++  %r = ashr i32 %a, 20
++  ret i32 %r
++}
++
++define i32 @ctlz_i32(i32 %a) {
++; CHECK-LABEL: ctlz_i32:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    bfffo %d0{#0:#32}, %d0
++; CHECK-NEXT:    rts
++  %r = call i32 @llvm.ctlz.i32(i32 %a, i1 false)
++  ret i32 %r
++}
++
++define i8 @ctlz_i8(i8 %a) {
++; CHECK-LABEL: ctlz_i8:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.b (7,%sp), %d0
++; CHECK-NEXT:    bfffo %d0{#0:#32}, %d0
++; CHECK-NEXT:    add.l #-24, %d0
++; CHECK-NEXT:    ; kill: def $bd0 killed $bd0 killed $d0
++; CHECK-NEXT:    rts
++  %r = call i8 @llvm.ctlz.i8(i8 %a, i1 false)
++  ret i8 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/Control/cmp.ll b/llvm/test/CodeGen/M68k/Control/cmp.ll
+index 11d55d63d..c5f51de2d 100644
+--- a/llvm/test/CodeGen/M68k/Control/cmp.ll
++++ b/llvm/test/CodeGen/M68k/Control/cmp.ll
+@@ -177,7 +177,7 @@ define i32 @test11(i64 %l) nounwind {
+ ; CHECK-LABEL: test11:
+ ; CHECK:       ; %bb.0: ; %entry
+ ; CHECK-NEXT:    move.l (4,%sp), %d0
+-; CHECK-NEXT:    and.l #-32768, %d0
++; CHECK-NEXT:    andi.w #-32768, %d0
+ ; CHECK-NEXT:    sub.l #32768, %d0
+ ; CHECK-NEXT:    seq %d0
+ ; CHECK-NEXT:    and.l #255, %d0
+-- 
+2.54.0 (Apple Git-157)
+

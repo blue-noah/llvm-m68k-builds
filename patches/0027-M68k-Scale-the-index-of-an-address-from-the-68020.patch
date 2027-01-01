@@ -1,0 +1,496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Fri, 1 Jan 2027 22:24:17 +0100
+Subject: [PATCH] [M68k] Scale the index of an address from the 68020
+
+From the 68020 the brief extension word of (d8,An,Xn) has a scale, and
+the backend shifted the index before. Fold a shift by 1, 2 or 3 in the
+address; print, parse and encode the scale. The parser accepts it only
+from the 68020.
+
+A PC-relative address takes no scaled index here: it is loaded in a
+register with LEA.
+
+scaled-index.ll, scaled-index-of-global.ll and scaled-index.s cover
+it.
+---
+ .../Target/M68k/AsmParser/M68kAsmParser.cpp   |   4 +-
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     |  48 ++++++--
+ llvm/lib/Target/M68k/M68kInstrFormats.td      |  20 ++--
+ llvm/lib/Target/M68k/M68kInstrInfo.td         |   9 +-
+ .../Target/M68k/MCTargetDesc/M68kBaseInfo.h   |   2 +-
+ .../M68k/MCTargetDesc/M68kMemOperandPrinter.h |   1 +
+ .../M68k/Data/scaled-index-of-global.ll       |  32 ++++++
+ llvm/test/CodeGen/M68k/Data/scaled-index.ll   | 108 ++++++++++++++++++
+ .../M68k/Data/store-of-extending-load.ll      |   3 +-
+ llvm/test/CodeGen/M68k/Data/zext-moveq.ll     |   3 +-
+ llvm/test/MC/M68k/Data/scaled-index.s         |  18 +++
+ 11 files changed, 219 insertions(+), 29 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Data/scaled-index-of-global.ll
+ create mode 100644 llvm/test/CodeGen/M68k/Data/scaled-index.ll
+ create mode 100644 llvm/test/MC/M68k/Data/scaled-index.s
+
+diff --git a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+index 954b515af..dda094876 100644
+--- a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
++++ b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+@@ -453,12 +453,14 @@ void M68kOperand::addARIDOperands(MCInst &Inst, unsigned N) const {
+ bool M68kOperand::isARII() const {
+   return isMemOp() &&
+          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
+-         M68k::AR32RegClass.contains(MemOp.OuterReg);
++         M68k::AR32RegClass.contains(MemOp.OuterReg) &&
++         (MemOp.Scale == 1 || MemOp.AtLeast68020);
+ }
+ void M68kOperand::addARIIOperands(MCInst &Inst, unsigned N) const {
+   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
+   Inst.addOperand(MCOperand::createReg(MemOp.OuterReg));
+   Inst.addOperand(MCOperand::createReg(MemOp.InnerReg));
++  Inst.addOperand(MCOperand::createImm(MemOp.Scale));
+ }
+ 
+ // ARIPD
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 2c2cbc036..7dde1d635 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -359,6 +359,7 @@ static bool onlyZeroOrSignFlagUses(SDValue Flags) {
+   bool matchAddressBase(SDValue N, M68kISelAddressMode &AM);
+   bool matchAddressRecursively(SDValue N, M68kISelAddressMode &AM,
+                                unsigned Depth);
++  bool matchScaledIndex(SDValue N, M68kISelAddressMode &AM);
+   bool matchADD(SDValue &N, M68kISelAddressMode &AM, unsigned Depth);
+   bool matchWrapper(SDValue N, M68kISelAddressMode &AM);
+ 
+@@ -369,7 +370,7 @@ static bool onlyZeroOrSignFlagUses(SDValue Flags) {
+   bool SelectARIPD(SDNode *Parent, SDValue N, SDValue &Base);
+   bool SelectARID(SDNode *Parent, SDValue N, SDValue &Imm, SDValue &Base);
+   bool SelectARII(SDNode *Parent, SDValue N, SDValue &Imm, SDValue &Base,
+-                  SDValue &Index);
++                  SDValue &Index, SDValue &Scale);
+   bool SelectAL(SDNode *Parent, SDValue N, SDValue &Sym);
+   bool SelectPCD(SDNode *Parent, SDValue N, SDValue &Imm);
+   bool SelectPCI(SDNode *Parent, SDValue N, SDValue &Imm, SDValue &Index);
+@@ -586,6 +587,21 @@ bool M68kDAGToDAGISel::matchLoadInAddress(LoadSDNode *N,
+   return false;
+ }
+ 
++/// From the 68020 the index is scaled for free, (d8,An,Xn*4): the register
++/// before the shift takes the place of the shifted one.
++bool M68kDAGToDAGISel::matchScaledIndex(SDValue N, M68kISelAddressMode &AM) {
++  if (!Subtarget->atLeastM68020() || N.getOpcode() != ISD::SHL ||
++      AM.AM != M68kISelAddressMode::AddrType::ARII || AM.hasFrameIndex() ||
++      AM.IndexReg.getNode())
++    return false;
++  auto *Amount = dyn_cast<ConstantSDNode>(N.getOperand(1));
++  if (!Amount || Amount->getZExtValue() < 1 || Amount->getZExtValue() > 3)
++    return false;
++  AM.IndexReg = N.getOperand(0);
++  AM.Scale = 1 << Amount->getZExtValue();
++  return true;
++}
++
+ bool M68kDAGToDAGISel::matchAddressRecursively(SDValue N,
+                                                M68kISelAddressMode &AM,
+                                                unsigned Depth) {
+@@ -648,6 +664,11 @@ bool M68kDAGToDAGISel::matchAddressRecursively(SDValue N,
+       return true;
+     break;
+ 
++  case ISD::SHL:
++    if (matchScaledIndex(N, AM))
++      return true;
++    break;
++
+   case ISD::FrameIndex:
+     if (AM.isDispAddrType() &&
+         AM.BaseType == M68kISelAddressMode::Base::RegBase &&
+@@ -723,6 +744,14 @@ bool M68kDAGToDAGISel::matchADD(SDValue &N, M68kISelAddressMode &AM,
+   // the add.
+   if (!AM.hasBase() && !AM.hasIndexReg()) {
+     N = Handle.getValue();
++    if (matchScaledIndex(N.getOperand(1), AM)) {
++      AM.BaseReg = N.getOperand(0);
++      return true;
++    }
++    if (matchScaledIndex(N.getOperand(0), AM)) {
++      AM.BaseReg = N.getOperand(1);
++      return true;
++    }
+     AM.BaseReg = N.getOperand(0);
+     AM.IndexReg = N.getOperand(1);
+     AM.Scale = 1;
+@@ -750,7 +779,8 @@ bool M68kDAGToDAGISel::matchWrapper(SDValue N, M68kISelAddressMode &AM) {
+     // If cannot match here just restore the old version
+     M68kISelAddressMode Backup = AM;
+ 
+-    if (AM.hasBase()) {
++    // Beside a scaled index the address goes to a register.
++    if (AM.hasBase() || AM.IndexReg.getNode()) {
+       return false;
+     }
+ 
+@@ -970,7 +1000,8 @@ static bool AllowARIIWithZeroDisp(SDNode *Parent) {
+ }
+ 
+ bool M68kDAGToDAGISel::SelectARII(SDNode *Parent, SDValue N, SDValue &Disp,
+-                                  SDValue &Base, SDValue &Index) {
++                                  SDValue &Base, SDValue &Index,
++                                  SDValue &Scale) {
+   M68kISelAddressMode AM(M68kISelAddressMode::AddrType::ARII);
+   LLVM_DEBUG(dbgs() << "Selecting AddrType::ARII: ");
+ 
+@@ -1004,7 +1035,8 @@ bool M68kDAGToDAGISel::SelectARII(SDNode *Parent, SDValue N, SDValue &Disp,
+     }
+   }
+ 
+-  if (!isAddressBase(AM.BaseReg) && isAddressBase(AM.IndexReg)) {
++  if (AM.Scale == 1 && !isAddressBase(AM.BaseReg) &&
++      isAddressBase(AM.IndexReg)) {
+     Base = AM.IndexReg;
+     Index = AM.BaseReg;
+   } else {
+@@ -1026,6 +1058,7 @@ bool M68kDAGToDAGISel::SelectARII(SDNode *Parent, SDValue N, SDValue &Disp,
+   }
+ 
+   Disp = getI8Imm(AM.Disp, SDLoc(N));
++  Scale = CurDAG->getTargetConstant(AM.Scale, SDLoc(N), MVT::i8);
+ 
+   LLVM_DEBUG(dbgs() << "SUCCESS\n");
+   return true;
+@@ -1193,14 +1226,15 @@ bool M68kDAGToDAGISel::SelectInlineAsmMemoryOperand(
+   // Generic memory operand.
+   case InlineAsm::ConstraintCode::m: {
+     // Try every supported (memory) addressing modes.
+-    SDValue Operands[4];
++    SDValue Operands[5];
+ 
+     // TODO: The ordering of the following SelectXXX is relatively...arbitrary,
+     // right now we simply sort them by descending complexity. Maybe we should
+     // adjust this by code model and/or relocation mode in the future.
+-    if (SelectARII(nullptr, Op, Operands[1], Operands[2], Operands[3]) &&
++    if (SelectARII(nullptr, Op, Operands[1], Operands[2], Operands[3],
++                   Operands[4]) &&
+         addKind(Operands[0], AMK::f)) {
+-      OutOps.insert(OutOps.end(), &Operands[0], Operands + 4);
++      OutOps.insert(OutOps.end(), &Operands[0], Operands + 5);
+       return false;
+     }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrFormats.td b/llvm/lib/Target/M68k/M68kInstrFormats.td
+index fcd622cf7..f6d9995d0 100644
+--- a/llvm/lib/Target/M68k/M68kInstrFormats.td
++++ b/llvm/lib/Target/M68k/M68kInstrFormats.td
+@@ -75,20 +75,15 @@ class MxEncMemOp {
+ }
+ 
+ class MxEncBriefExt<string reg_opnd, string disp_opnd,
+-                    bit size_w_l = false, int scale = 1,
+-                    string disp_encoder = ""> {
++                    bit size_w_l = false, string disp_encoder = "",
++                    dag scale = (descend 0b00)> {
+   dag Value = (descend
+     // D/A + REGISTER
+     (operand "$"#reg_opnd, 4),
+     // W/L
+     size_w_l,
+     // SCALE
+-    !cond(
+-      !eq(scale, 1) : 0b00,
+-      !eq(scale, 2) : 0b01,
+-      !eq(scale, 4) : 0b10,
+-      !eq(scale, 8) : 0b11
+-    ),
++    scale,
+     0b0,
+     // Displacement
+     (operand "$"#disp_opnd, 8, (encoder disp_encoder))
+@@ -145,8 +140,7 @@ class MxEncAddrMode_k<string opnd_name> : MxEncMemOp {
+                     /*REGISTER*/0b011);
+ 
+   let Supplement = MxEncBriefExt<opnd_name#".index", opnd_name#".disp",
+-                                 /*W/L*/true, /*SCALE*/1,
+-                                 "encodePCRelImm<8>">.Value;
++                                 /*W/L*/true, "encodePCRelImm<8>">.Value;
+ }
+ 
+ class MxEncAddrMode_q<string opnd_name> : MxEncMemOp {
+@@ -172,8 +166,10 @@ class MxEncAddrMode_f<string opnd_name> : MxEncMemOp {
+                      /*REGISTER*/(operand "$"#opnd_name#".reg", 3));
+ 
+   let Supplement = MxEncBriefExt<opnd_name#".index", opnd_name#".disp",
+-                                 /*W/L*/true, /*SCALE*/1,
+-                                 "encodeRelocImm<8>">.Value;
++                                 /*W/L*/true, "encodeRelocImm<8>",
++                                 (operand "$"#opnd_name#".scale", 2,
++                                          (encoder "encodeScale"),
++                                          (decoder "DecodeScale"))>.Value;
+ }
+ 
+ class MxEncAddrMode_j<string reg_opnd> : MxEncMemOp {
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index 422b73772..415113d39 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -351,14 +351,15 @@ foreach size = ["8", "16", "32"] in {
+ // ADDRESS REGISTER INDIRECT WITH INDEX. This addressing mode requires one word
+ // of extension. The address of the operand is the sum of the address in the
+ // address register, the signextended displacement integer in the low order eight
+-// bits of the extension word, and the contents of the index register.
++// bits of the extension word, and the contents of the index register, which the
++// 68020 and later multiply by a scale of 1, 2, 4 or 8.
+ // The reference is classified as a data reference with the exception of the
+ // jump and jump-to-subroutine instructions
+ def MxARII       : MxOpClass<"ARII">;
+ foreach size = ["8", "16", "32"] in {
+   defvar ResSize = !cast<MxSize>("MxSize"#size);
+-  def MxARII # size       : MxMemOp<(ops i8imm:$disp, AR32:$reg,    XR32:$index), ResSize, "f", "printARII"#size#"Mem", MxARII>;
+-  def MxARII # size # _TC : MxMemOp<(ops i8imm:$disp, AR32_TC:$reg, XR32:$index), ResSize, "f", "printARII"#size#"Mem", MxARII>;
++  def MxARII # size       : MxMemOp<(ops i8imm:$disp, AR32:$reg,    XR32:$index, scaleimm:$scale), ResSize, "f", "printARII"#size#"Mem", MxARII>;
++  def MxARII # size # _TC : MxMemOp<(ops i8imm:$disp, AR32_TC:$reg, XR32:$index, scaleimm:$scale), ResSize, "f", "printARII"#size#"Mem", MxARII>;
+ } // foreach size
+ 
+ // ABSOLUTE SHORT ADDRESS. This addressing mode requires one word of extension.
+@@ -539,7 +540,7 @@ let WantsParent = true in {
+   def MxCP_ARID  : ComplexPattern<iPTR, 2, "SelectARID",
+                                   [add, sub, mul, or, shl, frameindex]>;
+ 
+-  def MxCP_ARII  : ComplexPattern<iPTR, 3, "SelectARII",
++  def MxCP_ARII  : ComplexPattern<iPTR, 4, "SelectARII",
+                                   [add, sub, mul, or, shl, frameindex]>;
+ 
+   def MxCP_AL    : ComplexPattern<iPTR, 1, "SelectAL",
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h b/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h
+index 2a24b7943..b5a6f0790 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h
+@@ -39,7 +39,7 @@ namespace M68k {
+ /// ([bd,An],Xn,od)
+ /// ([bd,An,Xn],od)
+ /// TODO Implement scaling other than 1
+-enum { MemDisp = 0, MemBase = 1, MemIndex = 2, MemOuter = 3 };
++enum { MemDisp = 0, MemBase = 1, MemIndex = 2, MemScale = 3, MemOuter = 4 };
+ 
+ /// Enums for pc-relative memory operand decoding. Supports these forms:
+ /// (d,PC)
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMemOperandPrinter.h b/llvm/lib/Target/M68k/MCTargetDesc/M68kMemOperandPrinter.h
+index 7f8afcc97..466ea65a8 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMemOperandPrinter.h
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMemOperandPrinter.h
+@@ -57,6 +57,7 @@ protected:
+     impl().printOperand(MI, OpNum + M68k::MemBase, O);
+     O << ',';
+     impl().printOperand(MI, OpNum + M68k::MemIndex, O);
++    impl().printScale(MI, OpNum + M68k::MemScale, O);
+     O << ')';
+   }
+ 
+diff --git a/llvm/test/CodeGen/M68k/Data/scaled-index-of-global.ll b/llvm/test/CodeGen/M68k/Data/scaled-index-of-global.ll
+new file mode 100644
+index 000000000..007a82bdb
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Data/scaled-index-of-global.ll
+@@ -0,0 +1,32 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -relocation-model=pic -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -relocation-model=static -code-model=large -verify-machineinstrs | FileCheck %s --check-prefix=LARGE
++
++; A PC-relative address does not go in the same address as a scaled index: it
++; is loaded in a register first.
++
++@table = internal global [64 x i16] zeroinitializer, align 2
++
++define i32 @zext_load_from_table(i32 %i) {
++; CHECK-LABEL: zext_load_from_table:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    lea (table,%pc), %a0
++; CHECK-NEXT:    move.w (0,%a0,%d0*2), %d0
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    rts
++;
++; LARGE-LABEL: zext_load_from_table:
++; LARGE:         .cfi_startproc
++; LARGE-NEXT:  ; %bb.0:
++; LARGE-NEXT:    move.l (4,%sp), %d0
++; LARGE-NEXT:    move.l #table, %a0
++; LARGE-NEXT:    move.w (0,%a0,%d0*2), %d0
++; LARGE-NEXT:    and.l #65535, %d0
++; LARGE-NEXT:    rts
++  %q = getelementptr inbounds i16, ptr @table, i32 %i
++  %v = load i16, ptr %q, align 2
++  %r = zext i16 %v to i32
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/Data/scaled-index.ll b/llvm/test/CodeGen/M68k/Data/scaled-index.ll
+new file mode 100644
+index 000000000..0e8a95fbd
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Data/scaled-index.ll
+@@ -0,0 +1,108 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68000 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68000
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68020
++
++; From the 68020 an address scales its index by 2, 4 or 8 for free.
++
++define i16 @load_i16(ptr %p, i32 %i) {
++; M68000-LABEL: load_i16:
++; M68000:         .cfi_startproc
++; M68000-NEXT:  ; %bb.0:
++; M68000-NEXT:    move.l (8,%sp), %d0
++; M68000-NEXT:    add.l %d0, %d0
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.w (0,%a0,%d0), %d0
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: load_i16:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (8,%sp), %d0
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.w (0,%a0,%d0*2), %d0
++; M68020-NEXT:    rts
++  %q = getelementptr inbounds i16, ptr %p, i32 %i
++  %v = load i16, ptr %q, align 2
++  ret i16 %v
++}
++
++define i32 @load_i32(ptr %p, i32 %i) {
++; M68000-LABEL: load_i32:
++; M68000:         .cfi_startproc
++; M68000-NEXT:  ; %bb.0:
++; M68000-NEXT:    move.l (8,%sp), %d0
++; M68000-NEXT:    lsl.l #2, %d0
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.l (0,%a0,%d0), %d0
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: load_i32:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (8,%sp), %d0
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.l (0,%a0,%d0*4), %d0
++; M68020-NEXT:    rts
++  %q = getelementptr inbounds i32, ptr %p, i32 %i
++  %v = load i32, ptr %q, align 2
++  ret i32 %v
++}
++
++define i32 @load_by_eight(ptr %p, i32 %i) {
++; M68000-LABEL: load_by_eight:
++; M68000:         .cfi_startproc
++; M68000-NEXT:  ; %bb.0:
++; M68000-NEXT:    move.l (8,%sp), %d0
++; M68000-NEXT:    lsl.l #3, %d0
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.l (4,%a0,%d0), %d0
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: load_by_eight:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (8,%sp), %d0
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.l (4,%a0,%d0*8), %d0
++; M68020-NEXT:    rts
++  %q = getelementptr inbounds [8 x i8], ptr %p, i32 %i, i32 4
++  %v = load i32, ptr %q, align 2
++  ret i32 %v
++}
++
++define void @store_scaled(ptr %p, i32 %i, i16 %v) {
++; M68000-LABEL: store_scaled:
++; M68000:         .cfi_startproc
++; M68000-NEXT:  ; %bb.0:
++; M68000-NEXT:    move.l (8,%sp), %d0
++; M68000-NEXT:    add.l %d0, %d0
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.w (14,%sp), (0,%a0,%d0)
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: store_scaled:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (8,%sp), %d0
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.w (14,%sp), (0,%a0,%d0*2)
++; M68020-NEXT:    rts
++  %q = getelementptr inbounds i16, ptr %p, i32 %i
++  store i16 %v, ptr %q
++  ret void
++}
++
++; 16 is not a scale.
++define i32 @load_by_sixteen(ptr %p, i32 %i) {
++; CHECK-LABEL: load_by_sixteen:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    lsl.l #4, %d0
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.l (0,%a0,%d0), %d0
++; CHECK-NEXT:    rts
++  %q = getelementptr inbounds [16 x i8], ptr %p, i32 %i
++  %v = load i32, ptr %q, align 2
++  ret i32 %v
++}
+diff --git a/llvm/test/CodeGen/M68k/Data/store-of-extending-load.ll b/llvm/test/CodeGen/M68k/Data/store-of-extending-load.ll
+index f00056faf..85ce8bc64 100644
+--- a/llvm/test/CodeGen/M68k/Data/store-of-extending-load.ll
++++ b/llvm/test/CodeGen/M68k/Data/store-of-extending-load.ll
+@@ -13,9 +13,8 @@ define void @store_zext_load_from_table(ptr %p, i8 %o) {
+ ; CHECK-NEXT:  ; %bb.0:
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (11,%sp), %d0
+-; CHECK-NEXT:    add.l %d0, %d0
+ ; CHECK-NEXT:    lea (.Ltable,%pc), %a0
+-; CHECK-NEXT:    move.w (0,%a0,%d0), %d0
++; CHECK-NEXT:    move.w (0,%a0,%d0*2), %d0
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    move.l (4,%sp), %a0
+ ; CHECK-NEXT:    move.l %d0, (10,%a0)
+diff --git a/llvm/test/CodeGen/M68k/Data/zext-moveq.ll b/llvm/test/CodeGen/M68k/Data/zext-moveq.ll
+index f93ee226a..5bb063d0f 100644
+--- a/llvm/test/CodeGen/M68k/Data/zext-moveq.ll
++++ b/llvm/test/CodeGen/M68k/Data/zext-moveq.ll
+@@ -52,9 +52,8 @@ define i32 @load_word_indexed(ptr %p, i32 %i) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  ; %bb.0:
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
+-; CHECK-NEXT:    add.l %d0, %d0
+ ; CHECK-NEXT:    move.l (4,%sp), %a0
+-; CHECK-NEXT:    move.w (0,%a0,%d0), %d0
++; CHECK-NEXT:    move.w (0,%a0,%d0*2), %d0
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    rts
+   %a = getelementptr inbounds i16, ptr %p, i32 %i
+diff --git a/llvm/test/MC/M68k/Data/scaled-index.s b/llvm/test/MC/M68k/Data/scaled-index.s
+new file mode 100644
+index 000000000..b5eb06870
+--- /dev/null
++++ b/llvm/test/MC/M68k/Data/scaled-index.s
+@@ -0,0 +1,18 @@
++; RUN: llvm-mc -triple=m68k -mcpu=M68020 -show-encoding %s | FileCheck %s
++; RUN: not llvm-mc -triple=m68k -mcpu=M68000 %s 2>&1 | FileCheck %s --check-prefix=M68000
++
++; The scale is in bits 9 and 10 of the extension word, from the 68020.
++
++; M68000: error:
++; CHECK:      move.w  (0,%a0,%d1*2), %d0
++; CHECK-SAME: encoding: [0x30,0x30,0x1a,0x00]
++move.w	(0,%a0,%d1*2), %d0
++; CHECK:      move.l  (-4,%a1,%d2*4), %d3
++; CHECK-SAME: encoding: [0x26,0x31,0x2c,0xfc]
++move.l	(-4,%a1,%d2*4), %d3
++; CHECK:      move.b  %d0, (18,%a2,%a3*8)
++; CHECK-SAME: encoding: [0x15,0x80,0xbe,0x12]
++move.b	%d0, (18,%a2,%a3*8)
++; CHECK:      lea  (4,%a0,%d0*4), %a1
++; CHECK-SAME: encoding: [0x43,0xf0,0x0c,0x04]
++lea	(4,%a0,%d0*4), %a1
+-- 
+2.54.0 (Apple Git-157)
+

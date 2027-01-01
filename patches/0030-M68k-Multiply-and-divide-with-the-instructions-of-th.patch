@@ -1,0 +1,845 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Fri, 1 Jan 2027 22:24:19 +0100
+Subject: [PATCH] [M68k] Multiply and divide with the instructions of the
+ 68020
+
+Select the long forms with two registers: MULU.L and MULS.L Dh:Dl for
+the high half of a product, which division by a constant needs and was
+a call to __muldi3, and DIVUL.L and DIVSL.L for a quotient with its
+remainder. The 68060 traps on a 64-bit product, so there the call
+stays.
+
+Use the word instructions when the values are known to fit them: on
+the 68020 MULU.W takes 27 cycles and MULU.L 43, DIVU.W 44 and DIVU.L
+78. Multiply by a constant with up to three shifts and adds, and take
+a constant operand as an immediate.
+
+mul-div-68020.ll and MxDiMuLong.s cover it.
+---
+ .../Target/M68k/AsmParser/M68kAsmParser.cpp   |   9 +-
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     | 148 +++++++++++++-
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  71 ++++++-
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   |  71 +++++--
+ .../CodeGen/M68k/Arith/divide-by-constant.ll  |  12 +-
+ llvm/test/CodeGen/M68k/Arith/mul-div-68020.ll | 182 ++++++++++++++++++
+ .../M68k/Arith/mul-with-overflow-i8-i16.ll    |   4 +-
+ llvm/test/CodeGen/M68k/Arith/rem-68020.ll     |  35 +---
+ .../CodeGen/M68k/Arith/smul-with-overflow.ll  |   3 +-
+ .../CodeGen/M68k/Arith/umul-with-overflow.ll  |   3 +-
+ llvm/test/MC/M68k/Arith/Classes/MxDiMuLong.s  |  12 ++
+ 11 files changed, 493 insertions(+), 57 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Arith/mul-div-68020.ll
+ create mode 100644 llvm/test/MC/M68k/Arith/Classes/MxDiMuLong.s
+
+diff --git a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+index dda094876..bc9e8f38b 100644
+--- a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
++++ b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+@@ -1030,7 +1030,14 @@ bool M68kAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
+   bool First = true;
+   while (Parser.getTok().isNot(AsmToken::EndOfStatement)) {
+     if (!First) {
+-      eatComma();
++      // A pair of registers: mulu.l %d2, %d1:%d0
++      if (Parser.getTok().is(AsmToken::Colon)) {
++        SMLoc Loc = Parser.getTok().getLoc();
++        Operands.push_back(M68kOperand::createToken(":", Loc, Loc));
++        Parser.Lex();
++      } else {
++        eatComma();
++      }
+     } else {
+       First = false;
+     }
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 7dde1d635..5b1cf9b2a 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -32,6 +32,7 @@
+ #include "llvm/Support/Alignment.h"
+ #include "llvm/Support/Debug.h"
+ #include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/KnownBits.h"
+ #include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "llvm/Target/TargetMachine.h"
+@@ -345,6 +346,7 @@ static bool onlyZeroOrSignFlagUses(SDValue Flags) {
+     return static_cast<const M68kTargetMachine &>(TM);
+   }
+ 
++  void PreprocessISelDAG() override;
+   void Select(SDNode *N) override;
+ 
+   // Insert instructions to initialize the global base register in the
+@@ -363,7 +365,9 @@ static bool onlyZeroOrSignFlagUses(SDValue Flags) {
+   bool matchADD(SDValue &N, M68kISelAddressMode &AM, unsigned Depth);
+   bool matchWrapper(SDValue N, M68kISelAddressMode &AM);
+ 
+-  std::pair<bool, SDNode *> selectNode(SDNode *Node);
++  SDValue getLowWord(SDValue N);
++  bool selectWordMultiply(SDNode *Node);
++  bool selectWordDivision(SDNode *Node);
+ 
+   bool SelectARI(SDNode *Parent, SDValue N, SDValue &Base);
+   bool SelectARIPI(SDNode *Parent, SDValue N, SDValue &Base);
+@@ -860,6 +864,135 @@ bool M68kDAGToDAGISel::matchWrapper(SDValue N, M68kISelAddressMode &AM) {
+ // Selectors
+ //===----------------------------------------------------------------------===//
+ 
++/// A long whose low word is that of N, without the extension of that word when
++/// it is the only thing that N does.
++SDValue M68kDAGToDAGISel::getLowWord(SDValue N) {
++  if (N.getOpcode() == ISD::AND)
++    if (auto *Mask = dyn_cast<ConstantSDNode>(N.getOperand(1)))
++      if ((Mask->getZExtValue() & 0xFFFF) == 0xFFFF)
++        return N.getOperand(0);
++  if (N.getOpcode() == ISD::SIGN_EXTEND_INREG &&
++      cast<VTSDNode>(N.getOperand(1))->getVT() == MVT::i16)
++    return N.getOperand(0);
++  if ((N.getOpcode() == ISD::ZERO_EXTEND ||
++       N.getOpcode() == ISD::SIGN_EXTEND) &&
++      N.getOperand(0).getValueType() == MVT::i16) {
++    SDLoc DL(N);
++    SDValue Undef(
++        CurDAG->getMachineNode(TargetOpcode::IMPLICIT_DEF, DL, MVT::i32), 0);
++    return CurDAG->getTargetInsertSubreg(M68k::MxSubRegIndex16Lo, DL, MVT::i32,
++                                         Undef, N.getOperand(0));
++  }
++  return N;
++}
++
++/// MULU and MULS multiply two words into a long: 27 cycles on the 68020,
++/// MULU.L and MULS.L 43.
++bool M68kDAGToDAGISel::selectWordMultiply(SDNode *Node) {
++  if (Node->getValueType(0) != MVT::i32)
++    return false;
++  SDValue LHS = Node->getOperand(0), RHS = Node->getOperand(1);
++  APInt High = APInt::getHighBitsSet(32, 16);
++  bool Unsigned = CurDAG->MaskedValueIsZero(RHS, High) &&
++                  CurDAG->MaskedValueIsZero(LHS, High);
++  if (!Unsigned && (CurDAG->ComputeNumSignBits(RHS) <= 16 ||
++                    CurDAG->ComputeNumSignBits(LHS) <= 16))
++    return false;
++
++  SDLoc DL(Node);
++  SDValue Opd;
++  unsigned Opc;
++  if (auto *C = dyn_cast<ConstantSDNode>(RHS)) {
++    Opd = getI16Imm(int16_t(C->getZExtValue()), DL);
++    Opc = Unsigned ? M68k::UMULd32i16 : M68k::SMULd32i16;
++  } else {
++    Opd = CurDAG->getTargetExtractSubreg(M68k::MxSubRegIndex16Lo, DL, MVT::i16,
++                                         getLowWord(RHS));
++    Opc = Unsigned ? M68k::UMULd32d16 : M68k::SMULd32d16;
++  }
++  ReplaceNode(Node, CurDAG->getMachineNode(Opc, DL, MVT::i32, getLowWord(LHS),
++                                           Opd));
++  return true;
++}
++
++/// DIVU and DIVS divide a long by a word and leave the quotient in the low
++/// word and the remainder in the high one: 44 and 56 cycles on the 68020,
++/// DIVU.L and DIVS.L 78 and 90. Only when the quotient is known to fit.
++bool M68kDAGToDAGISel::selectWordDivision(SDNode *Node) {
++  if (Node->getValueType(0) != MVT::i32)
++    return false;
++  unsigned Opcode = Node->getOpcode();
++  bool Signed = Opcode == ISD::SDIV || Opcode == ISD::SDIVREM;
++  SDValue LHS = Node->getOperand(0), RHS = Node->getOperand(1);
++  auto *C = dyn_cast<ConstantSDNode>(RHS);
++  if (Signed) {
++    unsigned Bits = 33 - CurDAG->ComputeNumSignBits(LHS);
++    if (CurDAG->ComputeNumSignBits(RHS) <= 16)
++      return false;
++    // -2^(Bits-1) is the largest dividend, and the divisor can be -1.
++    uint64_t Largest = uint64_t(1) << (Bits - 1);
++    uint64_t Divisor = C ? std::abs(C->getSExtValue()) : 1;
++    if (Divisor == 0 || Largest / Divisor > 0x7FFF)
++      return false;
++  } else {
++    KnownBits Dividend = CurDAG->computeKnownBits(LHS);
++    KnownBits Divisor = CurDAG->computeKnownBits(RHS);
++    uint64_t Least = std::max<uint64_t>(Divisor.getMinValue().getZExtValue(), 1);
++    if (Divisor.getMaxValue().getZExtValue() > 0xFFFF ||
++        Dividend.getMaxValue().getZExtValue() / Least > 0xFFFF)
++      return false;
++  }
++
++  SDLoc DL(Node);
++  SDValue Opd;
++  unsigned Opc;
++  if (C) {
++    Opd = getI16Imm(int16_t(C->getZExtValue()), DL);
++    Opc = Signed ? M68k::SDIVd32i16 : M68k::UDIVd32i16;
++  } else {
++    Opd = CurDAG->getTargetExtractSubreg(M68k::MxSubRegIndex16Lo, DL, MVT::i16,
++                                         getLowWord(RHS));
++    Opc = Signed ? M68k::SDIVd32d16 : M68k::UDIVd32d16;
++  }
++  SDValue Both(CurDAG->getMachineNode(Opc, DL, MVT::i32, LHS, Opd), 0);
++  auto ExtendLow = [&](SDValue V) {
++    SDValue Low = CurDAG->getTargetExtractSubreg(M68k::MxSubRegIndex16Lo, DL,
++                                                 MVT::i16, V);
++    return SDValue(CurDAG->getMachineNode(Signed ? M68k::MOVSXd32d16
++                                                 : M68k::MOVZXd32d16,
++                                          DL, MVT::i32, Low),
++                   0);
++  };
++  if (SDValue Quotient(Node, 0); !Quotient.use_empty())
++    ReplaceUses(Quotient, ExtendLow(Both));
++  if (Opcode == ISD::SDIVREM || Opcode == ISD::UDIVREM)
++    if (SDValue Remainder(Node, 1); !Remainder.use_empty())
++      ReplaceUses(Remainder,
++                  ExtendLow(SDValue(CurDAG->getMachineNode(M68k::SWAP32d, DL,
++                                                           MVT::i32, Both),
++                                    0)));
++  CurDAG->RemoveDeadNode(Node);
++  return true;
++}
++
++/// The division that gives a remainder gives the quotient too: a division of
++/// the same values beside it goes.
++void M68kDAGToDAGISel::PreprocessISelDAG() {
++  for (SDNode &Node : CurDAG->allnodes()) {
++    unsigned Opcode = Node.getOpcode();
++    if ((Opcode != ISD::UDIVREM && Opcode != ISD::SDIVREM) || Node.use_empty())
++      continue;
++    SDNode *Quotient = CurDAG->getNodeIfExists(
++        Opcode == ISD::UDIVREM ? ISD::UDIV : ISD::SDIV,
++        CurDAG->getVTList(Node.getValueType(0)),
++        {Node.getOperand(0), Node.getOperand(1)});
++    if (Quotient)
++      CurDAG->ReplaceAllUsesOfValueWith(SDValue(Quotient, 0),
++                                        SDValue(&Node, 0));
++  }
++  CurDAG->RemoveDeadNodes();
++}
++
+ void M68kDAGToDAGISel::Select(SDNode *Node) {
+   unsigned Opcode = Node->getOpcode();
+   SDLoc DL(Node);
+@@ -888,6 +1021,19 @@ void M68kDAGToDAGISel::Select(SDNode *Node) {
+   case M68kISD::GLOBAL_BASE_REG:
+     ReplaceNode(Node, getGlobalBaseReg());
+     return;
++
++  case ISD::MUL:
++    if (selectWordMultiply(Node))
++      return;
++    break;
++
++  case ISD::SDIV:
++  case ISD::UDIV:
++  case ISD::SDIVREM:
++  case ISD::UDIVREM:
++    if (selectWordDivision(Node))
++      return;
++    break;
+   }
+ 
+   SelectCode(Node);
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 69fc6ea01..c08f33d05 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -93,11 +93,18 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+     setOperationAction(OP, MVT::i32, LibCall);
+   }
+ 
+-  // From the 68020 DIVS.L and DIVU.L are there: a remainder is the dividend
+-  // less the quotient times the divisor, not a call to __umodsi3, which
+-  // divides bit by bit.
+-  if (Subtarget.atLeastM68020())
++  // From the 68020 DIVUL.L and DIVSL.L give quotient and remainder together,
++  // and until the 68040 MULU.L and MULS.L give a 64-bit product: the 68060
++  // leaves that to the system, which emulates it.
++  if (Subtarget.atLeastM68020()) {
+     setOperationAction({ISD::SREM, ISD::UREM}, MVT::i32, Expand);
++    setOperationAction({ISD::SDIVREM, ISD::UDIVREM}, MVT::i32, Legal);
++    if (!Subtarget.atLeastM68060()) {
++      setOperationAction({ISD::SMUL_LOHI, ISD::UMUL_LOHI}, MVT::i32, Legal);
++      setOperationAction({ISD::MULHS, ISD::MULHU}, MVT::i32, Expand);
++      setTargetDAGCombine(ISD::MUL);
++    }
++  }
+ 
+   for (auto OP : {ISD::UMUL_LOHI, ISD::SMUL_LOHI}) {
+     setOperationAction(OP, MVT::i8, Expand);
+@@ -3723,10 +3730,66 @@ static SDValue combineSUBToCMP(SDNode *N, SelectionDAG &DAG,
+   return DCI.CombineTo(N, DAG.getUNDEF(VT), Cmp);
+ }
+ 
++/// A multiplication of longs by a constant with up to three digits, as 20, 100
++/// or 1000, written with the digits 1, 0 and -1: two shifts by register or by 8
++/// and two additions take under 20 cycles, MULS.L 44 until the 68040.
++static SDValue combineMUL(SDNode *N, SelectionDAG &DAG,
++                          TargetLowering::DAGCombinerInfo &DCI) {
++  EVT VT = N->getValueType(0);
++  auto *C = dyn_cast<ConstantSDNode>(N->getOperand(1));
++  if (VT != MVT::i32 || !C || !DCI.isAfterLegalizeDAG() ||
++      DAG.shouldOptForSize())
++    return SDValue();
++
++  SDValue X = N->getOperand(0);
++  uint32_t Value = C->getZExtValue();
++  if (Value == 0)
++    return SDValue();
++  unsigned Tail = llvm::countr_zero(Value);
++  Value >>= Tail;
++
++  // The digits from the lowest, always 1 or -1, up: how far each one is from
++  // the one before and its sign.
++  SmallVector<std::pair<unsigned, bool>, 3> Digits;
++  unsigned Distance = 0;
++  for (uint64_t Rest = Value; Rest; Rest >>= 1, ++Distance) {
++    if (!(Rest & 1))
++      continue;
++    if (Digits.size() == 3)
++      return SDValue();
++    bool Negative = (Rest & 3) == 3;
++    Digits.push_back({Distance, Negative});
++    Distance = 0;
++    Rest = Negative ? Rest + 1 : Rest - 1;
++  }
++
++  // MULU and MULS of words are fast enough for the longest.
++  if (Digits.size() == 3 &&
++      ((isUInt<16>(C->getZExtValue()) &&
++        DAG.MaskedValueIsZero(X, APInt::getHighBitsSet(32, 16))) ||
++       (isInt<16>(C->getSExtValue()) && DAG.ComputeNumSignBits(X) > 16)))
++    return SDValue();
++
++  SDLoc DL(N);
++  auto Shift = [&](SDValue V, unsigned Amount) {
++    return Amount ? DAG.getNode(ISD::SHL, DL, VT, V,
++                                DAG.getConstant(Amount, DL, VT))
++                  : V;
++  };
++  // The highest digit is 1.
++  SDValue Result = X;
++  for (unsigned I = Digits.size() - 1; I > 0; --I)
++    Result = DAG.getNode(Digits[I - 1].second ? ISD::SUB : ISD::ADD, DL, VT,
++                         Shift(Result, Digits[I].first), X);
++  return Shift(Result, Tail);
++}
++
+ SDValue M68kTargetLowering::PerformDAGCombine(SDNode *N,
+                                               DAGCombinerInfo &DCI) const {
+   SelectionDAG &DAG = DCI.DAG;
+   switch (N->getOpcode()) {
++  case ISD::MUL:
++    return combineMUL(N, DAG, DCI);
+   case M68kISD::SUB:
+     return combineSUBToCMP(N, DAG, DCI);
+   case M68kISD::SUBX:
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 813b2a1c8..1f781b63c 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -670,12 +670,12 @@ def : Pat<(udiv i8:$dst, i8:$opd),
+ 
+ def : Pat<(srem i8:$dst, i8:$opd),
+           (EXTRACT_SUBREG
+-            (ASR32di (ASR32di (SDIVd32d16 (MOVSXd32d8 $dst), (MOVSXd16d8 $opd)), 8), 8),
++            (SWAP32d (SDIVd32d16 (MOVSXd32d8 $dst), (MOVSXd16d8 $opd))),
+              MxSubRegIndex8Lo)>;
+ 
+ def : Pat<(urem i8:$dst, i8:$opd),
+           (EXTRACT_SUBREG
+-            (LSR32di (LSR32di (UDIVd32d16 (MOVZXd32d8 $dst), (MOVZXd16d8 $opd)), 8), 8),
++            (SWAP32d (UDIVd32d16 (MOVZXd32d8 $dst), (MOVZXd16d8 $opd))),
+              MxSubRegIndex8Lo)>;
+ 
+ // RR i16
+@@ -691,12 +691,12 @@ def : Pat<(udiv i16:$dst, i16:$opd),
+ 
+ def : Pat<(srem i16:$dst, i16:$opd),
+           (EXTRACT_SUBREG
+-            (ASR32di (ASR32di (SDIVd32d16 (MOVSXd32d16 $dst), $opd), 8), 8),
++            (SWAP32d (SDIVd32d16 (MOVSXd32d16 $dst), $opd)),
+              MxSubRegIndex16Lo)>;
+ 
+ def : Pat<(urem i16:$dst, i16:$opd),
+           (EXTRACT_SUBREG
+-            (LSR32di (LSR32di (UDIVd32d16 (MOVZXd32d16 $dst), $opd), 8), 8),
++            (SWAP32d (UDIVd32d16 (MOVZXd32d16 $dst), $opd)),
+              MxSubRegIndex16Lo)>;
+ 
+ // RI i8
+@@ -712,12 +712,12 @@ def : Pat<(udiv i8:$dst, Mxi8immSExt8:$opd),
+ 
+ def : Pat<(srem i8:$dst, Mxi8immSExt8:$opd),
+           (EXTRACT_SUBREG
+-            (ASR32di (ASR32di (SDIVd32i16 (MOVSXd32d8 $dst), (as_i16imm $opd)), 8), 8),
++            (SWAP32d (SDIVd32i16 (MOVSXd32d8 $dst), (as_i16imm $opd))),
+              MxSubRegIndex8Lo)>;
+ 
+ def : Pat<(urem i8:$dst, Mxi8immSExt8:$opd),
+           (EXTRACT_SUBREG
+-            (LSR32di (LSR32di (UDIVd32i16 (MOVZXd32d8 $dst), (as_i16imm $opd)), 8), 8),
++            (SWAP32d (UDIVd32i16 (MOVZXd32d8 $dst), (as_i16imm $opd))),
+              MxSubRegIndex8Lo)>;
+ 
+ // RI i16
+@@ -733,12 +733,12 @@ def : Pat<(udiv i16:$dst, Mxi16immSExt16:$opd),
+ 
+ def : Pat<(srem i16:$dst, Mxi16immSExt16:$opd),
+           (EXTRACT_SUBREG
+-            (ASR32di (ASR32di (SDIVd32i16 (MOVSXd32d16 $dst), imm:$opd), 8), 8),
++            (SWAP32d (SDIVd32i16 (MOVSXd32d16 $dst), imm:$opd)),
+              MxSubRegIndex16Lo)>;
+ 
+ def : Pat<(urem i16:$dst, Mxi16immSExt16:$opd),
+           (EXTRACT_SUBREG
+-            (LSR32di (LSR32di (UDIVd32i16 (MOVZXd32d16 $dst), imm:$opd), 8), 8),
++            (SWAP32d (UDIVd32i16 (MOVZXd32d16 $dst), imm:$opd)),
+              MxSubRegIndex16Lo)>;
+ 
+ 
+@@ -755,12 +755,12 @@ def : Pat<(mul i16:$dst, i16:$opd),
+ 
+ def : Pat<(mulhs i16:$dst, i16:$opd),
+           (EXTRACT_SUBREG
+-            (ASR32di (ASR32di (SMULd32d16 (MOVXd32d16 $dst), $opd), 8), 8),
++            (SWAP32d (SMULd32d16 (MOVXd32d16 $dst), $opd)),
+              MxSubRegIndex16Lo)>;
+ 
+ def : Pat<(mulhu i16:$dst, i16:$opd),
+           (EXTRACT_SUBREG
+-            (LSR32di (LSR32di (UMULd32d16 (MOVXd32d16 $dst), $opd), 8), 8),
++            (SWAP32d (UMULd32d16 (MOVXd32d16 $dst), $opd)),
+              MxSubRegIndex16Lo)>;
+ 
+ def : Pat<(mul i32:$dst, i32:$opd), (SMULd32d32 $dst, $opd)>;
+@@ -774,14 +774,61 @@ def : Pat<(mul i16:$dst, Mxi16immSExt16:$opd),
+ 
+ def : Pat<(mulhs i16:$dst, Mxi16immSExt16:$opd),
+           (EXTRACT_SUBREG
+-            (ASR32di (ASR32di (SMULd32i16 (MOVXd32d16 $dst), imm:$opd), 8), 8),
++            (SWAP32d (SMULd32i16 (MOVXd32d16 $dst), imm:$opd)),
+              MxSubRegIndex16Lo)>;
+ 
+ def : Pat<(mulhu i16:$dst, Mxi16immSExt16:$opd),
+           (EXTRACT_SUBREG
+-            (LSR32di (LSR32di (UMULd32i16 (MOVXd32d16 $dst), imm:$opd), 8), 8),
++            (SWAP32d (UMULd32i16 (MOVXd32d16 $dst), imm:$opd)),
+              MxSubRegIndex16Lo)>;
+ 
++/// MULU.L and MULS.L with a 64-bit product, Dh:Dl, and DIVUL.L and DIVSL.L,
++/// which give quotient and remainder of a 32-bit dividend, Dr:Dq. Both fields
++/// of the second word name a register that is written. The 68060 traps on the
++/// 64-bit products, and the system emulates them.
++/// ------------------------------------------------------
++///  F | E  D  C | B | A | 9  8  7  6  5  4  3 | 2  1  0
++/// ------------------------------------------------------
++///  0 | Dl / Dq | S | W | 0  0  0  0  0  0  0 | Dh / Dr
++/// ------------------------------------------------------
++let Defs = [CCR], Constraints = "$src = $dst",
++    Predicates = [AtLeastM68020] in {
++class MxDiMuPair<string MN, SDNode NODE, bits<10> CMD, bit SIGNED, bit WIDE>
++    : MxInst<(outs MxDRD32:$dst, MxDRD32:$hi),
++             (ins MxDRD32:$src, MxDRD32:$opd), MN#"\t$opd, ${hi}:$dst",
++             [(set i32:$dst, i32:$hi, (NODE i32:$src, i32:$opd))]> {
++  let Inst = (ascend
++    (descend CMD, /*MODE*/0b000, /*REGISTER*/(operand "$opd", 3)),
++    (descend 0b0, (operand "$dst", 3), SIGNED, WIDE, 0b0000000,
++             (operand "$hi", 3))
++  );
++}
++def UMUL64d32d32 : MxDiMuPair<"mulu.l", umullohi, 0x130, 0, 1>;
++def SMUL64d32d32 : MxDiMuPair<"muls.l", smullohi, 0x130, 1, 1>;
++// The disassembler would read DIVU.L as one of these with Dr equal to Dq.
++let isAsmParserOnly = 1 in {
++def UDIVREMd32d32 : MxDiMuPair<"divul.l", udivrem, 0x131, 0, 0>;
++def SDIVREMd32d32 : MxDiMuPair<"divsl.l", sdivrem, 0x131, 1, 0>;
++}
++
++// A constant that MOVEQ cannot load goes in the instruction, with no register.
++def SMULd32i32 : MxInst<(outs MxDRD32:$dst), (ins MxDRD32:$src, Mxi32imm:$opd),
++                        "muls.l\t$opd, $dst", []> {
++  let Inst = (ascend
++    (descend 0b0100110000, MxEncAddrMode_i<"opd", 32>.EA),
++    (descend 0b0, (operand "$dst", 3), 0b1, 0b0, 0b0000000000),
++    MxEncAddrMode_i<"opd", 32>.Supplement
++  );
++}
++}
++
++def MxImm32NotQuick : PatLeaf<(i32 imm), [{
++  return !isInt<8>(N->getSExtValue());
++}]>;
++let AddedComplexity = 10 in
++def : Pat<(mul i32:$dst, MxImm32NotQuick:$opd), (SMULd32i32 $dst, imm:$opd)>,
++      Requires<[AtLeastM68020]>;
++
+ 
+ //===----------------------------------------------------------------------===//
+ // NEG/NEGX/NOT
+diff --git a/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll b/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
+index bc51ef130..7a580143b 100644
+--- a/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
++++ b/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
+@@ -7,8 +7,7 @@ define zeroext i16 @test1(i16 zeroext %x) nounwind {
+ ; CHECK:       ; %bb.0: ; %entry
+ ; CHECK-NEXT:    move.w (6,%sp), %d0
+ ; CHECK-NEXT:    mulu #-1985, %d0
+-; CHECK-NEXT:    lsr.l #8, %d0
+-; CHECK-NEXT:    lsr.l #8, %d0
++; CHECK-NEXT:    swap %d0
+ ; CHECK-NEXT:    lsr.w #5, %d0
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    rts
+@@ -23,8 +22,7 @@ define zeroext i16 @test2(i8 signext %x, i16 zeroext %c) {
+ ; CHECK-NEXT:  ; %bb.0: ; %entry
+ ; CHECK-NEXT:    move.w (10,%sp), %d0
+ ; CHECK-NEXT:    mulu #-21845, %d0
+-; CHECK-NEXT:    lsr.l #8, %d0
+-; CHECK-NEXT:    lsr.l #8, %d0
++; CHECK-NEXT:    swap %d0
+ ; CHECK-NEXT:    lsr.w #1, %d0
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    rts
+@@ -56,8 +54,7 @@ define signext i16 @test4(i16 signext %x) nounwind {
+ ; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
+ ; CHECK-NEXT:    move.w (10,%sp), %d0
+ ; CHECK-NEXT:    muls #1986, %d0
+-; CHECK-NEXT:    asr.l #8, %d0
+-; CHECK-NEXT:    asr.l #8, %d0
++; CHECK-NEXT:    swap %d0
+ ; CHECK-NEXT:    moveq #15, %d1
+ ; CHECK-NEXT:    move.w %d0, %d2
+ ; CHECK-NEXT:    lsr.w %d1, %d2
+@@ -93,8 +90,7 @@ define signext i16 @test6(i16 signext %x) nounwind {
+ ; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
+ ; CHECK-NEXT:    move.w (10,%sp), %d0
+ ; CHECK-NEXT:    muls #26215, %d0
+-; CHECK-NEXT:    asr.l #8, %d0
+-; CHECK-NEXT:    asr.l #8, %d0
++; CHECK-NEXT:    swap %d0
+ ; CHECK-NEXT:    moveq #15, %d1
+ ; CHECK-NEXT:    move.w %d0, %d2
+ ; CHECK-NEXT:    lsr.w %d1, %d2
+diff --git a/llvm/test/CodeGen/M68k/Arith/mul-div-68020.ll b/llvm/test/CodeGen/M68k/Arith/mul-div-68020.ll
+new file mode 100644
+index 000000000..8fdd49073
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Arith/mul-div-68020.ll
+@@ -0,0 +1,182 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68020
++; RUN: llc < %s -mtriple=m68k -mcpu=M68060 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68060
++
++; MULU.L and DIVU.L with two registers give the 64-bit product and the quotient
++; with the remainder. The word forms are faster, when the values are known to
++; fit them. The 68060 traps on a 64-bit product, and calls __muldi3 for it.
++
++define i32 @high_half(i32 %a, i32 %b) {
++; M68020-LABEL: high_half:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (8,%sp), %d0
++; M68020-NEXT:    move.l (4,%sp), %d1
++; M68020-NEXT:    mulu.l %d0, %d0:%d1
++; M68020-NEXT:    rts
++;
++; M68060-LABEL: high_half:
++; M68060:         .cfi_startproc
++; M68060-NEXT:  ; %bb.0:
++; M68060-NEXT:    lea (-20,%sp), %sp
++; M68060-NEXT:    .cfi_def_cfa_offset -24
++; M68060-NEXT:    move.l (28,%sp), %d0
++; M68060-NEXT:    move.l %d0, (12,%sp)
++; M68060-NEXT:    move.l (24,%sp), %d0
++; M68060-NEXT:    move.l %d0, (4,%sp)
++; M68060-NEXT:    clr.l (8,%sp)
++; M68060-NEXT:    clr.l (%sp)
++; M68060-NEXT:    jsr __muldi3
++; M68060-NEXT:    lea (20,%sp), %sp
++; M68060-NEXT:    rts
++  %x = zext i32 %a to i64
++  %y = zext i32 %b to i64
++  %p = mul i64 %x, %y
++  %h = lshr i64 %p, 32
++  %r = trunc i64 %h to i32
++  ret i32 %r
++}
++
++define i32 @div_by_constant(i32 %a) {
++; M68020-LABEL: div_by_constant:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l #-858993459, %d0
++; M68020-NEXT:    move.l (4,%sp), %d1
++; M68020-NEXT:    mulu.l %d0, %d0:%d1
++; M68020-NEXT:    lsr.l #3, %d0
++; M68020-NEXT:    rts
++;
++; M68060-LABEL: div_by_constant:
++; M68060:         .cfi_startproc
++; M68060-NEXT:  ; %bb.0:
++; M68060-NEXT:    moveq #10, %d1
++; M68060-NEXT:    move.l (4,%sp), %d0
++; M68060-NEXT:    divu.l %d1, %d0
++; M68060-NEXT:    rts
++  %r = udiv i32 %a, 10
++  ret i32 %r
++}
++
++define i32 @quotient_and_remainder(i32 %a, i32 %b) {
++; CHECK-LABEL: quotient_and_remainder:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %d1
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    divul.l %d1, %d1:%d0
++; CHECK-NEXT:    eor.l %d1, %d0
++; CHECK-NEXT:    rts
++  %q = udiv i32 %a, %b
++  %r = urem i32 %a, %b
++  %s = xor i32 %q, %r
++  ret i32 %s
++}
++
++define i32 @signed_quotient_and_remainder(i32 %a, i32 %b) {
++; CHECK-LABEL: signed_quotient_and_remainder:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %d1
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    divsl.l %d1, %d1:%d0
++; CHECK-NEXT:    eor.l %d1, %d0
++; CHECK-NEXT:    rts
++  %q = sdiv i32 %a, %b
++  %r = srem i32 %a, %b
++  %s = xor i32 %q, %r
++  ret i32 %s
++}
++
++define i32 @mul_words(i16 zeroext %a, i16 zeroext %b) {
++; CHECK-LABEL: mul_words:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    mulu %d1, %d0
++; CHECK-NEXT:    rts
++  %x = zext i16 %a to i32
++  %y = zext i16 %b to i32
++  %r = mul i32 %x, %y
++  ret i32 %r
++}
++
++define i32 @mul_signed_words(i16 signext %a, i16 signext %b) {
++; CHECK-LABEL: mul_signed_words:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    rts
++  %x = sext i16 %a to i32
++  %y = sext i16 %b to i32
++  %r = mul i32 %x, %y
++  ret i32 %r
++}
++
++define i32 @div_words(i16 zeroext %a, i16 zeroext %b) {
++; CHECK-LABEL: div_words:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    divu %d0, %d1
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    rts
++  %x = zext i16 %a to i32
++  %y = zext i16 %b to i32
++  %r = udiv i32 %x, %y
++  ret i32 %r
++}
++
++; -32768 / -1 does not fit a word.
++define i32 @div_signed_words(i16 signext %a, i16 signext %b) {
++; CHECK-LABEL: div_signed_words:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    divs.l %d1, %d0
++; CHECK-NEXT:    rts
++  %x = sext i16 %a to i32
++  %y = sext i16 %b to i32
++  %r = sdiv i32 %x, %y
++  ret i32 %r
++}
++
++; Shifts and adds are faster than MULS.L.
++define i32 @mul_by_40(i32 %a) {
++; CHECK-LABEL: mul_by_40:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    lsl.l #3, %d1
++; CHECK-NEXT:    lsl.l #5, %d0
++; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    rts
++  %r = mul i32 %a, 40
++  ret i32 %r
++}
++
++define i32 @mul_by_12345(i32 %a) {
++; CHECK-LABEL: mul_by_12345:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    muls.l #12345, %d0
++; CHECK-NEXT:    rts
++  %r = mul i32 %a, 12345
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll b/llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll
+index 881b4fec0..adccf7e1f 100644
+--- a/llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll
++++ b/llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll
+@@ -35,7 +35,7 @@ define i1 @umul_i16(i16 %a, i16 %b, ptr %p) {
+ ; CHECK-NEXT:    move.w (10,%sp), %d0
+ ; CHECK-NEXT:    moveq #0, %d1
+ ; CHECK-NEXT:    move.w (6,%sp), %d1
+-; CHECK-NEXT:    muls.l %d0, %d1
++; CHECK-NEXT:    mulu %d0, %d1
+ ; CHECK-NEXT:    move.l (12,%sp), %a0
+ ; CHECK-NEXT:    move.w %d1, (%a0)
+ ; CHECK-NEXT:    moveq #0, %d0
+@@ -83,7 +83,7 @@ define i1 @smul_i16(i16 %a, i16 %b, ptr %p) {
+ ; CHECK-NEXT:    ext.l %d0
+ ; CHECK-NEXT:    move.w (6,%sp), %d1
+ ; CHECK-NEXT:    ext.l %d1
+-; CHECK-NEXT:    muls.l %d0, %d1
++; CHECK-NEXT:    muls %d0, %d1
+ ; CHECK-NEXT:    move.l (12,%sp), %a0
+ ; CHECK-NEXT:    move.w %d1, (%a0)
+ ; CHECK-NEXT:    move.l %d1, %d0
+diff --git a/llvm/test/CodeGen/M68k/Arith/rem-68020.ll b/llvm/test/CodeGen/M68k/Arith/rem-68020.ll
+index 91fc646af..b08dea362 100644
+--- a/llvm/test/CodeGen/M68k/Arith/rem-68020.ll
++++ b/llvm/test/CodeGen/M68k/Arith/rem-68020.ll
+@@ -8,17 +8,9 @@ define i32 @urem(i32 %a, i32 %b) {
+ ; CHECK-LABEL: urem:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  ; %bb.0:
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
+-; CHECK-NEXT:    move.l (12,%sp), %d1
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
+-; CHECK-NEXT:    move.l %d0, %d2
+-; CHECK-NEXT:    divu.l %d1, %d2
+-; CHECK-NEXT:    muls.l %d1, %d2
+-; CHECK-NEXT:    sub.l %d2, %d0
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (4,%sp), %d1
++; CHECK-NEXT:    divul.l %d0, %d0:%d1
+ ; CHECK-NEXT:    rts
+   %r = urem i32 %a, %b
+   ret i32 %r
+@@ -28,17 +20,9 @@ define i32 @srem(i32 %a, i32 %b) {
+ ; CHECK-LABEL: srem:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  ; %bb.0:
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
+-; CHECK-NEXT:    move.l (12,%sp), %d1
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
+-; CHECK-NEXT:    move.l %d0, %d2
+-; CHECK-NEXT:    divs.l %d1, %d2
+-; CHECK-NEXT:    muls.l %d1, %d2
+-; CHECK-NEXT:    sub.l %d2, %d0
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (4,%sp), %d1
++; CHECK-NEXT:    divsl.l %d0, %d0:%d1
+ ; CHECK-NEXT:    rts
+   %r = srem i32 %a, %b
+   ret i32 %r
+@@ -51,13 +35,14 @@ define i32 @urem6(i32 %a) {
+ ; CHECK-NEXT:    subq.l #4, %sp
+ ; CHECK-NEXT:    .cfi_def_cfa_offset -8
+ ; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
+-; CHECK-NEXT:    moveq #6, %d1
++; CHECK-NEXT:    move.l #-1431655765, %d1
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, %d2
+-; CHECK-NEXT:    divu.l %d1, %d2
+-; CHECK-NEXT:    move.l %d2, %d1
+-; CHECK-NEXT:    add.l %d1, %d1
+-; CHECK-NEXT:    lsl.l #2, %d2
++; CHECK-NEXT:    mulu.l %d1, %d1:%d2
++; CHECK-NEXT:    move.l %d1, %d2
++; CHECK-NEXT:    and.l #-4, %d2
++; CHECK-NEXT:    lsr.l #1, %d1
++; CHECK-NEXT:    and.l #2147483646, %d1
+ ; CHECK-NEXT:    add.l %d1, %d2
+ ; CHECK-NEXT:    sub.l %d2, %d0
+ ; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+diff --git a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+index 2f3bb41f0..0ef643d09 100644
+--- a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+@@ -75,8 +75,7 @@ define zeroext i16 @smul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
+ ; CHECK-NEXT:    move.w %d0, %d2
+ ; CHECK-NEXT:    asr.w %d1, %d2
+ ; CHECK-NEXT:    move.l %d0, %d3
+-; CHECK-NEXT:    asr.l #8, %d3
+-; CHECK-NEXT:    asr.l #8, %d3
++; CHECK-NEXT:    swap %d3
+ ; CHECK-NEXT:    moveq #42, %d1
+ ; CHECK-NEXT:    cmp.w %d2, %d3
+ ; CHECK-NEXT:    bne .LBB2_2
+diff --git a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+index c9252b4b8..912b892b6 100644
+--- a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+@@ -70,8 +70,7 @@ define zeroext i16 @umul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
+ ; CHECK-NEXT:    move.l %d2, %d0
+ ; CHECK-NEXT:    muls %d1, %d0
+ ; CHECK-NEXT:    mulu %d1, %d2
+-; CHECK-NEXT:    lsr.l #8, %d2
+-; CHECK-NEXT:    lsr.l #8, %d2
++; CHECK-NEXT:    swap %d2
+ ; CHECK-NEXT:    moveq #42, %d1
+ ; CHECK-NEXT:    tst.w %d2
+ ; CHECK-NEXT:    bne .LBB2_2
+diff --git a/llvm/test/MC/M68k/Arith/Classes/MxDiMuLong.s b/llvm/test/MC/M68k/Arith/Classes/MxDiMuLong.s
+new file mode 100644
+index 000000000..0a4310371
+--- /dev/null
++++ b/llvm/test/MC/M68k/Arith/Classes/MxDiMuLong.s
+@@ -0,0 +1,12 @@
++; RUN: llvm-mc -triple=m68k -mcpu=M68020 -show-encoding %s | FileCheck %s
++
++; The 64-bit product in Dh:Dl.
++; CHECK:      mulu.l  %d2, %d1:%d0
++; CHECK-SAME: encoding: [0x4c,0x02,0x04,0x01]
++mulu.l	%d2, %d1:%d0
++; CHECK:      muls.l  %d3, %d5:%d4
++; CHECK-SAME: encoding: [0x4c,0x03,0x4c,0x05]
++muls.l	%d3, %d5:%d4
++; CHECK:      muls.l  #12345, %d6
++; CHECK-SAME: encoding: [0x4c,0x3c,0x68,0x00,0x00,0x00,0x30,0x39]
++muls.l	#12345, %d6
+-- 
+2.54.0 (Apple Git-157)
+
