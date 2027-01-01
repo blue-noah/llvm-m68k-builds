@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Fri, 1 Jan 2027 22:24:13 +0100
+Subject: [PATCH] [M68k] Detect the overflow of byte and word
+ multiplications
+
+llvm.umul.with.overflow and llvm.smul.with.overflow of i8 and i16
+never reported an overflow: the flag was V after MULU or MULS of two
+words, which gives a long and always clears V. In Rust, checked_mul,
+overflowing_mul and saturating_mul of u8, i8, u16 and i16 were wrong.
+
+Compute the product in a long and compare it with the extension of its
+low byte or word.
+
+mul-with-overflow-i8-i16.ll covers the cases.
+---
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     | 76 +++++++-------
+ .../M68k/Arith/mul-with-overflow-i8-i16.ll    | 99 +++++++++++++++++++
+ .../CodeGen/M68k/Arith/smul-with-overflow.ll  | 62 ++++++++++--
+ .../CodeGen/M68k/Arith/umul-with-overflow.ll  | 55 +++++++++--
+ 4 files changed, 236 insertions(+), 56 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 3c8ec70bf..ea821e7a5 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -1557,6 +1557,7 @@ static bool isOverflowArithmetic(unsigned Opcode) {
+ }
+ 
+ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
++                                    const M68kSubtarget &Subtarget,
+                                     SDValue &Result, SDValue &CCR,
+                                     unsigned &CC) {
+   SDNode *N = Op.getNode();
+@@ -1565,23 +1566,36 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
+   SDValue RHS = N->getOperand(1);
+   SDLoc DL(Op);
+ 
+-  unsigned TruncOp = 0;
+-  auto PromoteMULO = [&](unsigned ExtOp) {
+-    // We don't have 8-bit multiplications, so promote i8 version of U/SMULO
+-    // to i16.
+-    // Ideally this should be done by legalizer but sadly there is no promotion
+-    // rule for U/SMULO at this moment.
+-    if (VT == MVT::i8) {
+-      LHS = DAG.getNode(ExtOp, DL, MVT::i16, LHS);
+-      RHS = DAG.getNode(ExtOp, DL, MVT::i16, RHS);
+-      VT = MVT::i16;
+-      TruncOp = ISD::TRUNCATE;
++  // MULU and MULS multiply words into a long and never overflow: the product
++  // has overflowed when it is not the extension of its low part. The 68000 has
++  // no multiplication of longs, but it has the high word.
++  unsigned Opcode = Op.getOpcode();
++  if ((Opcode == ISD::UMULO || Opcode == ISD::SMULO) && VT != MVT::i32) {
++    bool Signed = Opcode == ISD::SMULO;
++    CC = M68k::COND_NE;
++    if (VT == MVT::i16 && !Subtarget.atLeastM68020()) {
++      Result = DAG.getNode(ISD::MUL, DL, VT, LHS, RHS);
++      SDValue High =
++          DAG.getNode(Signed ? ISD::MULHS : ISD::MULHU, DL, VT, LHS, RHS);
++      SDValue Sign = Signed ? DAG.getNode(ISD::SRA, DL, VT, Result,
++                                          DAG.getConstant(15, DL, VT))
++                            : DAG.getConstant(0, DL, VT);
++      CCR = DAG.getNode(M68kISD::CMP, DL, MVT::i8, Sign, High);
++      return;
+     }
+-  };
++    EVT WideVT = VT == MVT::i8 ? MVT::i16 : MVT::i32;
++    unsigned ExtOp = Signed ? ISD::SIGN_EXTEND : ISD::ZERO_EXTEND;
++    SDValue Product = DAG.getNode(ISD::MUL, DL, WideVT,
++                                  DAG.getNode(ExtOp, DL, WideVT, LHS),
++                                  DAG.getNode(ExtOp, DL, WideVT, RHS));
++    Result = DAG.getNode(ISD::TRUNCATE, DL, VT, Product);
++    CCR = DAG.getNode(M68kISD::CMP, DL, MVT::i8,
++                      DAG.getNode(ExtOp, DL, WideVT, Result), Product);
++    return;
++  }
+ 
+-  bool NoOverflow = false;
+   unsigned BaseOp = 0;
+-  switch (Op.getOpcode()) {
++  switch (Opcode) {
+   default:
+     llvm_unreachable("Unknown ovf instruction!");
+   case ISD::SADDO:
+@@ -1601,36 +1615,20 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
+     CC = M68k::COND_CS;
+     break;
+   case ISD::UMULO:
+-    PromoteMULO(ISD::ZERO_EXTEND);
+-    NoOverflow = VT != MVT::i32;
+-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::UMUL;
++    BaseOp = M68kISD::UMUL;
+     CC = M68k::COND_VS;
+     break;
+   case ISD::SMULO:
+-    PromoteMULO(ISD::SIGN_EXTEND);
+-    NoOverflow = VT != MVT::i32;
+-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::SMUL;
++    BaseOp = M68kISD::SMUL;
+     CC = M68k::COND_VS;
+     break;
+   }
+ 
+-  SDVTList VTs;
+-  if (NoOverflow)
+-    VTs = DAG.getVTList(VT);
+-  else
+-    // Also sets CCR.
+-    VTs = DAG.getVTList(VT, MVT::i8);
+-
+-  SDValue Arith = DAG.getNode(BaseOp, DL, VTs, LHS, RHS);
++  // Also sets CCR.
++  SDValue Arith =
++      DAG.getNode(BaseOp, DL, DAG.getVTList(VT, MVT::i8), LHS, RHS);
+   Result = Arith.getValue(0);
+-  if (TruncOp)
+-    // Right now the only place to truncate is from i16 to i8.
+-    Result = DAG.getNode(TruncOp, DL, MVT::i8, Arith);
+-
+-  if (NoOverflow)
+-    CCR = DAG.getConstant(0, DL, N->getValueType(1));
+-  else
+-    CCR = Arith.getValue(1);
++  CCR = Arith.getValue(1);
+ }
+ 
+ SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
+@@ -1641,7 +1639,7 @@ SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
+   // a "setcc" instruction that checks the overflow flag.
+   SDValue Result, CCR;
+   unsigned CC;
+-  lowerOverflowArithmetic(Op, DAG, Result, CCR, CC);
++  lowerOverflowArithmetic(Op, DAG, Subtarget, Result, CCR, CC);
+ 
+   SDValue Overflow;
+   if (isa<ConstantSDNode>(CCR)) {
+@@ -2354,7 +2352,7 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
+     // Result is unused here.
+     SDValue Result;
+     unsigned CCode;
+-    lowerOverflowArithmetic(Cond, DAG, Result, Cond, CCode);
++    lowerOverflowArithmetic(Cond, DAG, Subtarget, Result, Cond, CCode);
+     CC = DAG.getConstant(CCode, DL, MVT::i8);
+     addTest = false;
+   }
+@@ -2517,7 +2515,7 @@ SDValue M68kTargetLowering::LowerBRCOND(SDValue Op, SelectionDAG &DAG) const {
+   if (isOverflowArithmetic(CondOpcode)) {
+     SDValue Result;
+     unsigned CCode;
+-    lowerOverflowArithmetic(Cond, DAG, Result, Cond, CCode);
++    lowerOverflowArithmetic(Cond, DAG, Subtarget, Result, Cond, CCode);
+ 
+     if (Inverted)
+       CCode = M68k::GetOppositeBranchCondition((M68k::CondCode)CCode);
+diff --git a/llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll b/llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll
+new file mode 100644
+index 000000000..881b4fec0
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Arith/mul-with-overflow-i8-i16.ll
+@@ -0,0 +1,99 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s
++
++; MULU and MULS of two words give a long and never set V: the overflow of a
++; byte or of a word is in the bits above the result.
++
++define i1 @umul_i8(i8 %a, i8 %b, ptr %p) {
++; CHECK-LABEL: umul_i8:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.b (11,%sp), %d0
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.b (7,%sp), %d1
++; CHECK-NEXT:    muls %d0, %d1
++; CHECK-NEXT:    move.l (12,%sp), %a0
++; CHECK-NEXT:    move.b %d1, (%a0)
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    and.w #255, %d0
++; CHECK-NEXT:    cmp.w %d0, %d1
++; CHECK-NEXT:    sne %d0
++; CHECK-NEXT:    rts
++  %r = call {i8, i1} @llvm.umul.with.overflow.i8(i8 %a, i8 %b)
++  %v = extractvalue {i8, i1} %r, 0
++  %o = extractvalue {i8, i1} %r, 1
++  store i8 %v, ptr %p
++  ret i1 %o
++}
++
++define i1 @umul_i16(i16 %a, i16 %b, ptr %p) {
++; CHECK-LABEL: umul_i16:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    muls.l %d0, %d1
++; CHECK-NEXT:    move.l (12,%sp), %a0
++; CHECK-NEXT:    move.w %d1, (%a0)
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    cmp.l %d0, %d1
++; CHECK-NEXT:    sne %d0
++; CHECK-NEXT:    rts
++  %r = call {i16, i1} @llvm.umul.with.overflow.i16(i16 %a, i16 %b)
++  %v = extractvalue {i16, i1} %r, 0
++  %o = extractvalue {i16, i1} %r, 1
++  store i16 %v, ptr %p
++  ret i1 %o
++}
++
++define i1 @smul_i8(i8 %a, i8 %b, ptr %p) {
++; CHECK-LABEL: smul_i8:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.b (11,%sp), %d0
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    move.b (7,%sp), %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    muls %d0, %d1
++; CHECK-NEXT:    move.l (12,%sp), %a0
++; CHECK-NEXT:    move.b %d1, (%a0)
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    cmp.w %d0, %d1
++; CHECK-NEXT:    sne %d0
++; CHECK-NEXT:    rts
++  %r = call {i8, i1} @llvm.smul.with.overflow.i8(i8 %a, i8 %b)
++  %v = extractvalue {i8, i1} %r, 0
++  %o = extractvalue {i8, i1} %r, 1
++  store i8 %v, ptr %p
++  ret i1 %o
++}
++
++define i1 @smul_i16(i16 %a, i16 %b, ptr %p) {
++; CHECK-LABEL: smul_i16:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0:
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    muls.l %d0, %d1
++; CHECK-NEXT:    move.l (12,%sp), %a0
++; CHECK-NEXT:    move.w %d1, (%a0)
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    cmp.l %d0, %d1
++; CHECK-NEXT:    sne %d0
++; CHECK-NEXT:    rts
++  %r = call {i16, i1} @llvm.smul.with.overflow.i16(i16 %a, i16 %b)
++  %v = extractvalue {i16, i1} %r, 0
++  %o = extractvalue {i16, i1} %r, 1
++  store i16 %v, ptr %p
++  ret i1 %o
++}
+diff --git a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+index bb91594fc..a626883df 100644
+--- a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+@@ -4,14 +4,27 @@
+ define zeroext i8 @smul_i8(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-LABEL: smul_i8:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    suba.l #4, %sp
++; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.b (15,%sp), %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
+ ; CHECK-NEXT:    move.b (11,%sp), %d0
+-; CHECK-NEXT:    moveq #0, %d1
+-; CHECK-NEXT:    move.b (7,%sp), %d1
+-; CHECK-NEXT:    muls %d0, %d1
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d2
++; CHECK-NEXT:    ext.w %d2
++; CHECK-NEXT:    moveq #42, %d1
++; CHECK-NEXT:    cmp.w %d2, %d0
++; CHECK-NEXT:    bne .LBB0_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
++; CHECK-NEXT:    move.b %d0, %d1
++; CHECK-NEXT:  .LBB0_2: ; %entry
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.w %d1, %d0
+-; CHECK-NEXT:    and.l #255, %d0
++; CHECK-NEXT:    move.b %d1, %d0
++; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
++; CHECK-NEXT:    adda.l #4, %sp
+ ; CHECK-NEXT:    rts
+ entry:
+   %smul = tail call { i8, i1 } @llvm.smul.with.overflow.i8(i8 %a, i8 %b)
+@@ -24,7 +37,21 @@ entry:
+ define zeroext i8 @smul_i8_no_ovf(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-LABEL: smul_i8_no_ovf:
+ ; CHECK:       ; %bb.0: ; %entry
++; CHECK-NEXT:    move.b (11,%sp), %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    move.b (7,%sp), %d0
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    cmp.w %d1, %d0
++; CHECK-NEXT:    bne .LBB1_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
+ ; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB1_2: ; %entry
++; CHECK-NEXT:    and.l #255, %d0
+ ; CHECK-NEXT:    rts
+ entry:
+   %smul = tail call { i8, i1 } @llvm.smul.with.overflow.i8(i8 %a, i8 %b)
+@@ -39,10 +66,27 @@ declare { i8, i1 } @llvm.smul.with.overflow.i8(i8, i8) nounwind readnone
+ define zeroext i16 @smul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
+ ; CHECK-LABEL: smul_i16:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    move.w (6,%sp), %d0
+-; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    suba.l #8, %sp
++; CHECK-NEXT:    movem.l %d2-%d3, (0,%sp) ; 12-byte Folded Spill
++; CHECK-NEXT:    move.w (14,%sp), %d0
++; CHECK-NEXT:    move.w (18,%sp), %d1
+ ; CHECK-NEXT:    muls %d1, %d0
+-; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    moveq #15, %d1
++; CHECK-NEXT:    move.w %d0, %d2
++; CHECK-NEXT:    asr.w %d1, %d2
++; CHECK-NEXT:    move.l %d0, %d3
++; CHECK-NEXT:    asr.l #8, %d3
++; CHECK-NEXT:    asr.l #8, %d3
++; CHECK-NEXT:    moveq #42, %d1
++; CHECK-NEXT:    cmp.w %d2, %d3
++; CHECK-NEXT:    bne .LBB2_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:  .LBB2_2: ; %entry
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    movem.l (0,%sp), %d2-%d3 ; 12-byte Folded Reload
++; CHECK-NEXT:    adda.l #8, %sp
+ ; CHECK-NEXT:    rts
+ entry:
+   %smul = tail call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %a, i16 %b)
+diff --git a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+index daa5ca0c9..a53afcded 100644
+--- a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+@@ -4,14 +4,25 @@
+ define zeroext i8 @umul_i8(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-LABEL: umul_i8:
+ ; CHECK:       ; %bb.0: ; %entry
++; CHECK-NEXT:    suba.l #4, %sp
++; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.b (15,%sp), %d1
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (11,%sp), %d0
+-; CHECK-NEXT:    moveq #0, %d1
+-; CHECK-NEXT:    move.b (7,%sp), %d1
+-; CHECK-NEXT:    muls %d0, %d1
++; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d2
++; CHECK-NEXT:    and.w #255, %d2
++; CHECK-NEXT:    moveq #42, %d1
++; CHECK-NEXT:    cmp.w %d2, %d0
++; CHECK-NEXT:    bne .LBB0_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
++; CHECK-NEXT:    move.b %d0, %d1
++; CHECK-NEXT:  .LBB0_2: ; %entry
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.w %d1, %d0
+-; CHECK-NEXT:    and.l #255, %d0
++; CHECK-NEXT:    move.b %d1, %d0
++; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
++; CHECK-NEXT:    adda.l #4, %sp
+ ; CHECK-NEXT:    rts
+ entry:
+   %umul = tail call { i8, i1 } @llvm.umul.with.overflow.i8(i8 %a, i8 %b)
+@@ -24,7 +35,19 @@ entry:
+ define zeroext i8 @umul_i8_no_ovf(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-LABEL: umul_i8_no_ovf:
+ ; CHECK:       ; %bb.0: ; %entry
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.b (11,%sp), %d1
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.b (7,%sp), %d0
++; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:    and.w #255, %d1
++; CHECK-NEXT:    cmp.w %d1, %d0
++; CHECK-NEXT:    bne .LBB1_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
+ ; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB1_2: ; %entry
++; CHECK-NEXT:    and.l #255, %d0
+ ; CHECK-NEXT:    rts
+ entry:
+   %umul = tail call { i8, i1 } @llvm.umul.with.overflow.i8(i8 %a, i8 %b)
+@@ -39,10 +62,26 @@ declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8) nounwind readnone
+ define zeroext i16 @umul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
+ ; CHECK-LABEL: umul_i16:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    move.w (6,%sp), %d0
+-; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    suba.l #4, %sp
++; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    move.w (14,%sp), %d1
++; CHECK-NEXT:    move.l %d2, %d0
+ ; CHECK-NEXT:    muls %d1, %d0
+-; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    mulu %d1, %d2
++; CHECK-NEXT:    lsr.l #8, %d2
++; CHECK-NEXT:    lsr.l #8, %d2
++; CHECK-NEXT:    moveq #42, %d1
++; CHECK-NEXT:    tst.w %d2
++; CHECK-NEXT:    bne .LBB2_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:  .LBB2_2: ; %entry
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
++; CHECK-NEXT:    adda.l #4, %sp
+ ; CHECK-NEXT:    rts
+ entry:
+   %umul = tail call { i16, i1 } @llvm.umul.with.overflow.i16(i16 %a, i16 %b)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Fri, 1 Jan 2027 22:24:14 +0100
+Subject: [PATCH] [M68k] Clear memory with CLR from the 68020
+
+A store of zero was a MOVE of an immediate, 2 bytes longer than CLR
+for a byte or a word and 4 for a long. The 68000 reads the memory
+before CLR writes it; from the 68020 it does not, so there CLR is
+right for every store, volatile ones too.
+
+clear-memory.ll covers the cases.
+---
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   | 46 ++++++++++++++++
+ llvm/test/CodeGen/M68k/Atomics/load-store.ll  |  8 +--
+ llvm/test/CodeGen/M68k/Atomics/rmw.ll         |  2 +-
+ .../CodeModel/Large/Atomics/load-store.ll     | 16 +++---
+ .../M68k/CodeModel/Large/Atomics/rmw.ll       |  4 +-
+ llvm/test/CodeGen/M68k/Data/clear-memory.ll   | 55 +++++++++++++++++++
+ 6 files changed, 116 insertions(+), 15 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Data/clear-memory.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 60a2b94c5..333ab070b 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -1276,3 +1276,49 @@ def ADD32xi : MxPseudo<(outs MxXRD32:$dst),
+ let AddedComplexity = 16 in
+ def : Pat<(add i32:$src, Mxi32immSExt32:$opd),
+           (ADD32xi MxXRD32:$src, imm:$opd)>;
++
++//===----------------------------------------------------------------------===//
++// CLR of memory
++//===----------------------------------------------------------------------===//
++
++/// CLR stores a zero without an immediate: 4 bytes less than MOVE.L #0, 2 less
++/// than MOVE.B and MOVE.W, with the same flags. The 68000 reads the memory
++/// before it writes it, which a device could see: only from the 68020.
++/// ---------------------------+------+---------+---------
++///  F  E  D  C  B  A  9  8    | 7  6 | 5  4  3 | 2  1  0
++/// ---------------------------+------+---------+---------
++///  0  1  0  0  0  0  1  0    | SIZE |  MODE   |   REG
++/// ---------------------------+------+---------+---------
++let Defs = [CCR], mayStore = 1, Predicates = [AtLeastM68020] in {
++class MxClr_M<MxType TYPE, MxOpBundle DST, MxEncMemOp DST_ENC>
++    : MxInst<(outs), (ins DST.Op:$dst), "clr."#TYPE.Prefix#"\t$dst",
++             [(store (TYPE.VT 0), DST.Pat:$dst)]> {
++  let Inst = (ascend
++    (descend 0b01000010, !cast<MxEncSize>("MxEncSize"#TYPE.Size).Value,
++             DST_ENC.EA),
++    DST_ENC.Supplement
++  );
++}
++
++foreach S = [8, 16, 32] in {
++  def CLR#S#o : MxClr_M<!cast<MxType>("MxType"#S),
++                      !cast<MxOpBundle>("MxOp"#S#"AddrMode_o"),
++                      MxEncAddrMode_o<"dst">>;
++  def CLR#S#e : MxClr_M<!cast<MxType>("MxType"#S),
++                      !cast<MxOpBundle>("MxOp"#S#"AddrMode_e"),
++                      MxEncAddrMode_e<"dst">>;
++  def CLR#S#j : MxClr_M<!cast<MxType>("MxType"#S),
++                      !cast<MxOpBundle>("MxOp"#S#"AddrMode_j"),
++                      MxEncAddrMode_j<"dst">>;
++  def CLR#S#p : MxClr_M<!cast<MxType>("MxType"#S),
++                      !cast<MxOpBundle>("MxOp"#S#"AddrMode_p"),
++                      MxEncAddrMode_p<"dst">>;
++  def CLR#S#f : MxClr_M<!cast<MxType>("MxType"#S),
++                      !cast<MxOpBundle>("MxOp"#S#"AddrMode_f"),
++                      MxEncAddrMode_f<"dst">>;
++  def CLR#S#b : MxClr_M<!cast<MxType>("MxType"#S),
++                      !cast<MxOpBundle>("MxOp"#S#"AddrMode_b"),
++                      MxEncAddrMode_abs<"dst", true>>;
++}
++}
++
+diff --git a/llvm/test/CodeGen/M68k/Atomics/load-store.ll b/llvm/test/CodeGen/M68k/Atomics/load-store.ll
+index adb715eb8..fe90a9dfd 100644
+--- a/llvm/test/CodeGen/M68k/Atomics/load-store.ll
++++ b/llvm/test/CodeGen/M68k/Atomics/load-store.ll
+@@ -213,7 +213,7 @@ define i64 @atomic_load_i64_unordered(ptr %a) nounwind {
+ ; ATOMIC-NEXT:    suba.l #12, %sp
+ ; ATOMIC-NEXT:    move.l (16,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_load_8
+ ; ATOMIC-NEXT:    adda.l #12, %sp
+ ; ATOMIC-NEXT:    rts
+@@ -237,7 +237,7 @@ define i64 @atomic_load_i64_monotonic(ptr %a) nounwind {
+ ; ATOMIC-NEXT:    suba.l #12, %sp
+ ; ATOMIC-NEXT:    move.l (16,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_load_8
+ ; ATOMIC-NEXT:    adda.l #12, %sp
+ ; ATOMIC-NEXT:    rts
+@@ -533,7 +533,7 @@ define void @atomic_store_i64_unordered(ptr %a, i64 %val) nounwind {
+ ; ATOMIC-NEXT:    move.l %d0, (4,%sp)
+ ; ATOMIC-NEXT:    move.l (24,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (12,%sp)
++; ATOMIC-NEXT:    clr.l (12,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_store_8
+ ; ATOMIC-NEXT:    adda.l #20, %sp
+ ; ATOMIC-NEXT:    rts
+@@ -565,7 +565,7 @@ define void @atomic_store_i64_monotonic(ptr %a, i64 %val) nounwind {
+ ; ATOMIC-NEXT:    move.l %d0, (4,%sp)
+ ; ATOMIC-NEXT:    move.l (24,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (12,%sp)
++; ATOMIC-NEXT:    clr.l (12,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_store_8
+ ; ATOMIC-NEXT:    adda.l #20, %sp
+ ; ATOMIC-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+index 3cc0fa7d0..e96335ae1 100644
+--- a/llvm/test/CodeGen/M68k/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+@@ -445,7 +445,7 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) ; 24-byte Folded Spill
+ ; ATOMIC-NEXT:    move.l (64,%sp), %d3
+ ; ATOMIC-NEXT:    move.l %d3, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-NEXT:    move.l (60,%sp), %d4
+ ; ATOMIC-NEXT:    move.l (56,%sp), %d5
+ ; ATOMIC-NEXT:    jsr __atomic_load_8
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/load-store.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/load-store.ll
+index 36d569896..7464255ce 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/load-store.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/load-store.ll
+@@ -372,7 +372,7 @@ define i64 @atomic_load_i64_unordered(ptr %a) nounwind {
+ ; ATOMIC-NEXT:    suba.l #12, %sp
+ ; ATOMIC-NEXT:    move.l (16,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_load_8
+ ; ATOMIC-NEXT:    adda.l #12, %sp
+ ; ATOMIC-NEXT:    rts
+@@ -382,7 +382,7 @@ define i64 @atomic_load_i64_unordered(ptr %a) nounwind {
+ ; ATOMIC-PIC-NEXT:    suba.l #12, %sp
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %d0
+ ; ATOMIC-PIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-PIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-PIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-PIC-NEXT:    jsr (__atomic_load_8@PLT,%pc)
+ ; ATOMIC-PIC-NEXT:    adda.l #12, %sp
+ ; ATOMIC-PIC-NEXT:    rts
+@@ -416,7 +416,7 @@ define i64 @atomic_load_i64_monotonic(ptr %a) nounwind {
+ ; ATOMIC-NEXT:    suba.l #12, %sp
+ ; ATOMIC-NEXT:    move.l (16,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_load_8
+ ; ATOMIC-NEXT:    adda.l #12, %sp
+ ; ATOMIC-NEXT:    rts
+@@ -426,7 +426,7 @@ define i64 @atomic_load_i64_monotonic(ptr %a) nounwind {
+ ; ATOMIC-PIC-NEXT:    suba.l #12, %sp
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %d0
+ ; ATOMIC-PIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-PIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-PIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-PIC-NEXT:    jsr (__atomic_load_8@PLT,%pc)
+ ; ATOMIC-PIC-NEXT:    adda.l #12, %sp
+ ; ATOMIC-PIC-NEXT:    rts
+@@ -944,7 +944,7 @@ define void @atomic_store_i64_unordered(ptr %a, i64 %val) nounwind {
+ ; ATOMIC-NEXT:    move.l %d0, (4,%sp)
+ ; ATOMIC-NEXT:    move.l (24,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (12,%sp)
++; ATOMIC-NEXT:    clr.l (12,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_store_8
+ ; ATOMIC-NEXT:    adda.l #20, %sp
+ ; ATOMIC-NEXT:    rts
+@@ -958,7 +958,7 @@ define void @atomic_store_i64_unordered(ptr %a, i64 %val) nounwind {
+ ; ATOMIC-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; ATOMIC-PIC-NEXT:    move.l (24,%sp), %d0
+ ; ATOMIC-PIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-PIC-NEXT:    move.l #0, (12,%sp)
++; ATOMIC-PIC-NEXT:    clr.l (12,%sp)
+ ; ATOMIC-PIC-NEXT:    jsr (__atomic_store_8@PLT,%pc)
+ ; ATOMIC-PIC-NEXT:    adda.l #20, %sp
+ ; ATOMIC-PIC-NEXT:    rts
+@@ -1004,7 +1004,7 @@ define void @atomic_store_i64_monotonic(ptr %a, i64 %val) nounwind {
+ ; ATOMIC-NEXT:    move.l %d0, (4,%sp)
+ ; ATOMIC-NEXT:    move.l (24,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (12,%sp)
++; ATOMIC-NEXT:    clr.l (12,%sp)
+ ; ATOMIC-NEXT:    jsr __atomic_store_8
+ ; ATOMIC-NEXT:    adda.l #20, %sp
+ ; ATOMIC-NEXT:    rts
+@@ -1018,7 +1018,7 @@ define void @atomic_store_i64_monotonic(ptr %a, i64 %val) nounwind {
+ ; ATOMIC-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; ATOMIC-PIC-NEXT:    move.l (24,%sp), %d0
+ ; ATOMIC-PIC-NEXT:    move.l %d0, (%sp)
+-; ATOMIC-PIC-NEXT:    move.l #0, (12,%sp)
++; ATOMIC-PIC-NEXT:    clr.l (12,%sp)
+ ; ATOMIC-PIC-NEXT:    jsr (__atomic_store_8@PLT,%pc)
+ ; ATOMIC-PIC-NEXT:    adda.l #20, %sp
+ ; ATOMIC-PIC-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+index e352d4247..b29a729c7 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+@@ -853,7 +853,7 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) ; 24-byte Folded Spill
+ ; ATOMIC-NEXT:    move.l (64,%sp), %d3
+ ; ATOMIC-NEXT:    move.l %d3, (%sp)
+-; ATOMIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-NEXT:    move.l (60,%sp), %d4
+ ; ATOMIC-NEXT:    move.l (56,%sp), %d5
+ ; ATOMIC-NEXT:    jsr __atomic_load_8
+@@ -904,7 +904,7 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) ; 24-byte Folded Spill
+ ; ATOMIC-PIC-NEXT:    move.l (64,%sp), %d3
+ ; ATOMIC-PIC-NEXT:    move.l %d3, (%sp)
+-; ATOMIC-PIC-NEXT:    move.l #0, (4,%sp)
++; ATOMIC-PIC-NEXT:    clr.l (4,%sp)
+ ; ATOMIC-PIC-NEXT:    move.l (60,%sp), %d4
+ ; ATOMIC-PIC-NEXT:    move.l (56,%sp), %d5
+ ; ATOMIC-PIC-NEXT:    jsr (__atomic_load_8@PLT,%pc)
+diff --git a/llvm/test/CodeGen/M68k/Data/clear-memory.ll b/llvm/test/CodeGen/M68k/Data/clear-memory.ll
+new file mode 100644
+index 000000000..014c0899d
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Data/clear-memory.ll
+@@ -0,0 +1,55 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k -mcpu=M68000 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68000
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68020
++
++; From the 68020 CLR writes memory without reading it first, and it is 2 to 4
++; bytes shorter than a MOVE of #0. The 68000 reads first.
++
++define void @clear(ptr %p, i32 %i) {
++; M68000-LABEL: clear:
++; M68000:         .cfi_startproc
++; M68000-NEXT:  ; %bb.0:
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.w #0, (20,%a0)
++; M68000-NEXT:    move.b #0, (%a0)
++; M68000-NEXT:    move.l (8,%sp), %d0
++; M68000-NEXT:    move.l #0, (0,%a0,%d0)
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: clear:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    clr.w (20,%a0)
++; M68020-NEXT:    clr.b (%a0)
++; M68020-NEXT:    move.l (8,%sp), %d0
++; M68020-NEXT:    clr.l (0,%a0,%d0)
++; M68020-NEXT:    rts
++  store i8 0, ptr %p
++  %q = getelementptr i8, ptr %p, i32 20
++  store i16 0, ptr %q
++  %r = getelementptr i8, ptr %p, i32 %i
++  store i32 0, ptr %r, align 2
++  ret void
++}
++
++; A volatile store is one write too.
++define void @clear_volatile(ptr %p) {
++; M68000-LABEL: clear_volatile:
++; M68000:         .cfi_startproc
++; M68000-NEXT:  ; %bb.0:
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.w #0, (%a0)
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: clear_volatile:
++; M68020:         .cfi_startproc
++; M68020-NEXT:  ; %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    clr.w (%a0)
++; M68020-NEXT:    rts
++  store volatile i16 0, ptr %p
++  ret void
++}
++;; NOTE: These prefixes are unused and the list is autogenerated. Do not add tests below this line:
++; CHECK: {{.*}}
+-- 
+2.54.0 (Apple Git-157)
+
