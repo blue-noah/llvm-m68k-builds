@@ -1,6 +1,6 @@
 # llvm-m68k-builds
 
-Builds of `llc`, LLVM's code generator, with only the backend for the Motorola 68000 family and our changes to it, for Linux x86-64 and for Macs with Apple silicon. They are made for HiraHira, a game for the Amiga written in Rust.
+Builds of `llc`, LLVM's code generator, with only the backend for the Motorola 68000 family and our changes to it, for Linux x86-64 and for Macs with Apple silicon. They are made for HiraHira, a game for the Amiga written in Rust. What they are for, how to use them and what each patch does: [blue-noah.github.io/llvm-m68k-builds](https://blue-noah.github.io/llvm-m68k-builds/).
 
 This repository is not affiliated with the LLVM or Rust projects. The patches have not been proposed to LLVM.
 
@@ -93,7 +93,7 @@ define void @bump(i32 %x) {
 ## How to change a patch or make a release
 
 1. `./build.sh <folder>` downloads the sources, applies the patches, builds llc and the test tools, runs the backend's tests and packs llc. It needs zsh, git, a C++ compiler, CMake, Ninja and Python 3, and 4 GB of space; the first time it takes about 12 minutes on a Mac with an M4, download included. `<folder>/build/bin/llc` can be used at once.
-2. Open a pull request with the patch, its test inside it and its row in the table above. CI builds llc on both systems and runs the tests.
+2. Open a pull request with the patch, its test inside it, its row in the table above and its link in `docs/index.html`, and run `./patches_page.py`, which writes the table on the site (it needs [uv](https://docs.astral.sh/uv/)). CI checks the site, builds llc on both systems and runs the tests.
 3. After the merge, push a tag on `main`: LLVM's version and a revision, as in `23.1.7-r1`. CI builds again and publishes the release.
 
 ## License

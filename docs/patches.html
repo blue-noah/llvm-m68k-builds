@@ -1,0 +1,197 @@
+<!doctype html>
+<!-- Written by patches_page.py from README.md: do not change it by hand. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>The patches - llvm-m68k-builds</title>
+<meta name="description" content="What each of the 33 patches to LLVM's backend for the Motorola 68000 family changes, why, and the test that covers it.">
+<link rel="canonical" href="https://blue-noah.github.io/llvm-m68k-builds/patches.html">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="band"><div class="in">
+<nav aria-label="Pages">
+<a href="./">llvm-m68k-builds</a>
+<a href="https://github.com/blue-noah/llvm-m68k-builds/releases/latest">Download</a>
+<a href="https://github.com/blue-noah/llvm-m68k-builds">Source</a>
+</nav>
+<h1>The 33 patches</h1>
+<p class="lead">9 correct an error. 24 make smaller or faster code. They apply in this order to the LLVM of Rust's nightly. “The game” is HiraHira. The number of each patch opens its file.</p>
+</div></header>
+<main class="band"><div class="in">
+<article class="patch" id="0001">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0001-M68k-Keep-CCR-live-across-register-copies.patch">0001</a> Keep CCR live across register copies <span class="fix">correction</span></h3>
+<p>A copy between registers ends up between the compare and the branch: the <code>move</code> to a data register writes N and Z, and the branch reads the wrong flags. COPY does not declare that it writes CCR, so any pass after register allocation can put it there.</p>
+<p class="tests">Tests: <code>copy-preserves-ccr.mir</code>, <code>Control/copy-between-compare-and-branch.ll</code>; corrected the expectations of <code>Atomics/rmw.ll</code>, which contained the same error</p>
+</article>
+<article class="patch" id="0002">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0002-M68k-Load-0x8000-0xFFFF-into-address-registers-in-fu.patch">0002</a> Load 0x8000-0xFFFF into address registers in full <span class="fix">correction</span></h3>
+<p><code>0xFFFF</code> loaded into an address register with <code>movea.w</code>, which sign-extends it.</p>
+<p class="tests">Tests: <code>Data/load-imm.ll</code></p>
+</article>
+<article class="patch" id="0003">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0003-M68k-Encode-DIVS.L-and-DIVU.L-with-Dr-equal-to-Dq.patch">0003</a> Encode DIVS.L and DIVU.L with Dr equal to Dq <span class="fix">correction</span></h3>
+<p><code>divu.l</code> and <code>divs.l</code> encoded with Dr = 0: with the quotient outside d0, the CPU writes the remainder to d0. The assembler text is right, the object is not.</p>
+<p class="tests">Tests: <code>MC/M68k/Arith/Classes/MxDiMu.s</code></p>
+</article>
+<article class="patch" id="0004">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0004-M68k-Keep-the-index-beside-a-frame-index-in-addresse.patch">0004</a> Keep the index beside a frame index in addresses <span class="fix">correction</span></h3>
+<p>The address of a stack object plus a register becomes the address of the object: the index is lost. It hit compiler-builtins <code>memcpy</code> with unaligned sources.</p>
+<p class="tests">Tests: <code>Data/frame-index-plus-register.ll</code></p>
+</article>
+<article class="patch" id="0005">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0005-M68k-Read-the-carry-with-scs-not-subx-for-SETCC_CARR.patch">0005</a> Read the carry with scs, not subx, for SETCC_CARRY <span class="fix">correction</span></h3>
+<p><code>(select (x == 0), y, -1)</code> becomes an OR with a mask taken from the carry of <code>cmp x, 1</code>, and the mask was made with <code>subx d,d</code>. SUBX reads X, but CMP and TST do not write it: the mask came from the carry left by an earlier addition. It hit <code>u32::try_from(u64).unwrap_or(u32::MAX)</code> in the game. Now it is <code>scs</code> plus <code>ext</code>, which read C.</p>
+<p class="tests">Tests: <code>Control/setcc-carry-after-cmp.ll</code></p>
+</article>
+<article class="patch" id="0006">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0006-M68k-Collapse-a-MOVEM-downwards-only-below-every-reg.patch">0006</a> Collapse a MOVEM downwards only below every register <span class="fix">correction</span></h3>
+<p>The pass that merges the MOVEMs on the stack put a register in the slot below the chain if it was lower than the highest register of the chain, not lower than all of them: with d2 at 4(sp) and d6 at 8(sp), d5 at 0(sp) became <code>movem.l %d2/%d5-%d6,(0,%sp)</code>, which writes d2 at 0 and d5 at 4. In the game the intuition.library base was reloaded from the slot of another value.</p>
+<p class="tests">Tests: two new cases in <code>CollapseMOVEM.mir</code></p>
+</article>
+<article class="patch" id="0007">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0007-M68k-Do-not-fold-an-extending-load-into-a-memory-mov.patch">0007</a> Do not fold an extending load into a memory move <span class="fix">correction</span></h3>
+<p>An i32 <code>store</code> of a zero-extended i16 load became a memory-to-memory <code>move.l</code>: the MOVE mm patterns accept any non-indexed load, and <code>isSafeStoreLoad</code> only looked at the chains. The <code>move.l</code> reads the two bytes after the i16 and, big-endian, puts the i16 in the high half. In the game the pair's angle, 256 in a table of i16, came back as 0x01000000: the turning flower stayed out of its column while the pair came down. Now the fold is refused if the load extends.</p>
+<p class="tests">Tests: <code>Data/store-of-extending-load.ll</code></p>
+</article>
+<article class="patch" id="0008">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0008-M68k-Widen-i16-to-i32-only-into-data-registers.patch">0008</a> Widen i16 to i32 only into data registers <span class="fix">correction</span></h3>
+<p><code>and.l #65535, %aN</code> and <code>ext.l %aN</code>, which do not exist: ANDI and EXT work only on data registers, and the encoder silently writes the data register with the same number, so the object and its disassembly look right. The pseudos that widen an i16 to i32, <code>MOVZXd32d16</code> and <code>MOVSXd32d16</code>, had an XR32 destination, so the register allocator could give them an address register, and their expansion after allocation puts the AND or the EXT on the destination. The address kept the high half of what was in the register, and the data register with the same number had its own high half rewritten. It was in the game, and in compiler-builtins in the <code>f16</code> and complex number functions. Now both pseudos have a DR32 destination, like the 8-bit ones: a value wanted in an address register is copied there after the widening. The machine verifier rejected the old code too.</p>
+<p class="tests">Tests: <code>Data/extend-i16-into-address-register.ll</code>; corrected the expectations of <code>register-spills.ll</code>, which contained the same error</p>
+</article>
+<article class="patch" id="0009">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0009-M68k-Select-ADDQ-SUBQ-and-TST.patch">0009</a> Select ADDQ, SUBQ and TST</h3>
+<p>The backend had no ADDQ, SUBQ or TST. Adding 1 to 8 was ADDI, 6 bytes for a long, a comparison with zero CMPI #0, and a pointer stepped by 4 went to a data register and back, as ADD32di was preferred to LEA. Now a plain add of −8 to 8 is ADDQ or SUBQ, in an address register too; an add or subtract whose flags are read is ADDQ or SUBQ of the same sign on a data register; a comparison with zero is TST.</p>
+<p class="tests">Tests: <code>Arith/add-sub-quick.ll</code>, <code>MC/M68k/Arith/Classes/MxQuick.s</code></p>
+</article>
+<article class="patch" id="0010">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0010-M68k-Compare-with-CMP-when-the-difference-is-not-rea.patch">0010</a> Compare with CMP when the difference is not read</h3>
+<p>Every comparison was a SUB, as X86 does, and the SUB was never turned back into a CMP when the difference was not read, so two live registers were compared with a MOVE to a scratch register and a SUB. Now it is CMP, except when a SETCC of the carry is turned back into the carry of an ADDX or SUBX: those read X, which CMP does not write. <code>combineADDX</code> and <code>combineSUBX</code> no longer take the flags of a CMP as a carry.</p>
+<p class="tests">Tests: <code>Control/cmp-without-sub.ll</code></p>
+</article>
+<article class="patch" id="0011">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0011-M68k-Compare-with-CMPA-when-the-right-operand-is-an-.patch">0011</a> Compare with CMPA when the right operand is an address</h3>
+<p>A comparison of two registers wanted a data register on the right, so a pointer compared with the end of its loop was copied to a data register and back each turn. Now CMPA.L when the right register is an address register, through the pseudo <code>CMP32xr</code>, expanded after register allocation.</p>
+<p class="tests">Tests: <code>Control/cmp-without-sub.ll</code>, <code>MC/M68k/Arith/Classes/MxQuick.s</code></p>
+</article>
+<article class="patch" id="0012">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0012-M68k-Demote-single-register-MOVEM-to-MOVE-where-the-.patch">0012</a> Demote single-register MOVEM to MOVE where the flags are dead</h3>
+<p>Spills and reloads are MOVEM, which leaves the flags alone, and every one the collapser did not merge stayed a MOVEM.L of one register, 4 bytes and on the 68020 about twice the cycles of a MOVE.L. A new pass after the collapser, only when optimising, makes it MOVE.L where every path from it writes CCR before reading it, and always for a reload into an address register (MOVEA writes no flag).</p>
+<p class="tests">Tests: <code>demote-movem.mir</code>; the pass added to <code>pipeline.ll</code></p>
+</article>
+<article class="patch" id="0013">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0013-M68k-Expand-32-bit-remainders-from-the-68020.patch">0013</a> Expand 32-bit remainders from the 68020</h3>
+<p>SREM and UREM of i32 were calls to <code>__modsi3</code> and <code>__umodsi3</code>, which divide bit by bit, also on the 68020, where DIVS.L and DIVU.L are there. Now from the 68020 a remainder is a division, a multiplication and a subtraction.</p>
+<p class="tests">Tests: <code>Arith/rem-68020.ll</code></p>
+</article>
+<article class="patch" id="0014">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0014-M68k-Keep-a-16-bit-constant-offset-in-the-displaceme.patch">0014</a> Keep a 16-bit constant offset in the displacement</h3>
+<p>An address with a constant offset beyond the 8 bits of <code>(d8,An,Xn)</code> became a MOVE of the offset into a data register and an indexed access, <code>move.l #10672,%d1</code> and <code>(0,%a2,%d1)</code>, 1 668 times in the game, where <code>(d16,An)</code> takes it in the instruction. Now SelectARII leaves such an address to ARID.</p>
+<p class="tests">Tests: <code>Data/constant-offset-displacement.ll</code></p>
+</article>
+<article class="patch" id="0015">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0015-M68k-Zero-extend-with-MOVEQ-0-and-a-move.patch">0015</a> Zero-extend with MOVEQ #0 and a move</h3>
+<p>A zero-extension after register allocation was a MOVE and an <code>and.l #255</code> or <code>#65535</code>, 6 bytes and an AND, 1 885 in the game. Now it is <code>moveq #0</code> and the move of the byte or word, also for a load, unless the destination is the source or an address operand.</p>
+<p class="tests">Tests: <code>Data/zext-moveq.ll</code></p>
+</article>
+<article class="patch" id="0016">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0016-M68k-Demote-single-register-MOVEM.W-to-MOVE.W-too.patch">0016</a> Demote single-register MOVEM.W to MOVE.W too</h3>
+<p>0012 left the single-register MOVEM.W of spills and reloads alone, 1 118 in the game. Now they are MOVE.W where the flags are dead, also for a byte register.</p>
+<p class="tests">Tests: <code>demote-movem-word.mir</code></p>
+</article>
+<article class="patch" id="0017">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0017-M68k-Move-a-copy-before-the-flags-setter-instead-of-.patch">0017</a> Move a copy before the flags' setter instead of saving CCR</h3>
+<p>0001 saves CCR around a copy between a flag setter and its reader, 384 times in the game. Now the copy goes before the setter when nothing in between reads or writes its registers, and CCR is saved only when it cannot.</p>
+<p class="tests">Tests: <code>copy-before-compare.mir</code></p>
+</article>
+<article class="patch" id="0018">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0018-M68k-Rematerialize-constants-instead-of-spilling-the.patch">0018</a> Rematerialize constants instead of spilling them</h3>
+<p>Constants were not rematerialised, so a constant kept across a loop was spilled and reloaded. Now MOVI is rematerialisable; where CCR is live a pseudo that keeps it is put there, moved before the flag setter when it can be, else with CCR saved around it.</p>
+<p class="tests">Tests: <code>Alloc/remat-constant.ll</code>, <code>remat-constant-keep-ccr.mir</code></p>
+</article>
+<article class="patch" id="0019">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0019-M68k-Use-SUBQ-and-ADDQ-when-only-Z-and-N-of-the-flag.patch">0019</a> Use SUBQ and ADDQ when only Z and N of the flags are read</h3>
+<p>An add of −1 to −8 whose flags were read was ADDI, as SUBQ #1 and ADDQ #−1 differ in C, X and V: <code>add.l #-1,%d2</code> and <code>bne</code>. Now it is SUBQ or ADDQ when only EQ, NE, MI or PL read the flags.</p>
+<p class="tests">Tests: <code>Arith/add-sub-quick-zn.ll</code></p>
+</article>
+<article class="patch" id="0020">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0020-M68k-Shift-a-long-by-16-with-SWAP-and-CLR.W.patch">0020</a> Shift a long by 16 with SWAP and CLR.W</h3>
+<p>The backend had no SWAP or CLR, so a shift by 16 was <code>moveq #16</code> and a shift by register. Now it is SWAP and CLR.W, or SWAP and EXT.L, and for 17 to 24 the same and a shift by the rest.</p>
+<p class="tests">Tests: <code>Arith/shift-by-16.ll</code>, <code>MC/M68k/ShiftRotate/swap-clr.s</code></p>
+</article>
+<article class="patch" id="0021">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0021-M68k-Add-a-constant-to-an-address-register-with-LEA-.patch">0021</a> Add a constant to an address register with LEA or ADDA</h3>
+<p>An add of a constant to a long was ADD32di, which wants a data register, so a pointer stepped by more than 8 went to a data register and back, <code>move.l %a1,%d0</code>, <code>add.l #32,%d0</code> and <code>move.l %d0,%a1</code>, 198 times in the game. Now a plain add of a constant is the pseudo <code>ADD32xi</code>, which takes either kind of register and after register allocation becomes ADDI.L, LEA (d16,An),An or ADDA.L.</p>
+<p class="tests">Tests: <code>Arith/add-address-constant.ll</code></p>
+</article>
+<article class="patch" id="0022">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0022-M68k-Detect-the-overflow-of-byte-and-word-multiplica.patch">0022</a> Detect the overflow of byte and word multiplications <span class="fix">correction</span></h3>
+<p><code>umul.with.overflow</code> and <code>smul.with.overflow</code> of i8 and i16 never reported an overflow: the flag was V after a MULU or MULS of two words, which always clears it. In Rust <code>checked_mul</code>, <code>overflowing_mul</code> and <code>saturating_mul</code> of <code>u8</code>, <code>i8</code>, <code>u16</code> and <code>i16</code> were wrong. Now the product is a long, compared with the extension of its low part. The game does not use them.</p>
+<p class="tests">Tests: <code>Arith/mul-with-overflow-i8-i16.ll</code></p>
+</article>
+<article class="patch" id="0023">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0023-M68k-Clear-memory-with-CLR-from-the-68020.patch">0023</a> Clear memory with CLR from the 68020</h3>
+<p>A store of zero was a MOVE of an immediate. From the 68020, where CLR does not read the memory first, it is CLR, 2 or 4 bytes shorter.</p>
+<p class="tests">Tests: <code>Data/clear-memory.ll</code></p>
+</article>
+<article class="patch" id="0024">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0024-M68k-Shift-left-by-one-with-ADD.patch">0024</a> Shift left by one with ADD</h3>
+<p>A shift left by one was LSL, 4 cycles on the 68020. Now it is ADD of the register to itself, 2 cycles.</p>
+<p class="tests">Tests: <code>Arith/shl-by-one.ll</code></p>
+</article>
+<article class="patch" id="0025">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0025-M68k-Adjust-the-stack-with-ADDQ-SUBQ-and-LEA.patch">0025</a> Adjust the stack with ADDQ, SUBQ and LEA</h3>
+<p>The prologue and the epilogue moved the stack pointer with SUBA.L and ADDA.L, 6 bytes each. Now SUBQ and ADDQ up to 8 bytes, and LEA (d16,%sp),%sp up to 32 KB.</p>
+<p class="tests">Tests: <code>Alloc/stack-adjustment.ll</code></p>
+</article>
+<article class="patch" id="0026">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0026-M68k-Test-a-bool-without-NEG.patch">0026</a> Test a bool without NEG</h3>
+<p>A bool used as a condition went through a NEG. Now its byte is tested.</p>
+<p class="tests">Tests: <code>Control/branch-on-bool.ll</code></p>
+</article>
+<article class="patch" id="0027">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0027-M68k-Scale-the-index-of-an-address-from-the-68020.patch">0027</a> Scale the index of an address from the 68020</h3>
+<p>The index of an address was shifted before the access. From the 68020 the address scales it by 2, 4 or 8, <code>(d8,An,Xn*4)</code>; the assembler reads and encodes the scale too.</p>
+<p class="tests">Tests: <code>Data/scaled-index.ll</code>, <code>Data/scaled-index-of-global.ll</code>, <code>MC/M68k/Data/scaled-index.s</code></p>
+</article>
+<article class="patch" id="0028">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0028-M68k-Describe-the-addressing-modes-to-the-optimizer.patch">0028</a> Describe the addressing modes to the optimizer</h3>
+<p>The optimizer did not know the addressing modes, and prepared pointers and offsets that needed instructions of their own. Now <code>isLegalAddressingMode</code> describes them.</p>
+<p class="tests">Tests: <code>Data/addressing-modes-in-loops.ll</code></p>
+</article>
+<article class="patch" id="0029">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0029-M68k-Allow-misaligned-accesses-from-the-68020.patch">0029</a> Allow misaligned accesses from the 68020</h3>
+<p>A word or a long of alignment 1 was read and written a byte at a time. From the 68020 an odd address is allowed, and it is one access.</p>
+<p class="tests">Tests: <code>Data/misaligned-access.ll</code></p>
+</article>
+<article class="patch" id="0030">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0030-M68k-Multiply-and-divide-with-the-instructions-of-th.patch">0030</a> Multiply and divide with the instructions of the 68020</h3>
+<p>The high half of a product was a call to <code>__muldi3</code>, also to divide by a constant, and a quotient and its remainder took a division and a multiplication. From the 68020 they are <code>mulu.l Dh:Dl</code> and one <code>divul.l</code>; the 68060, which traps on a 64-bit product, keeps the call. MULU.W and DIVU.W take the place of the long ones when the values are known to fit, and a multiplication by a constant is up to three shifts and adds.</p>
+<p class="tests">Tests: <code>Arith/mul-div-68020.ll</code>, <code>MC/M68k/Arith/Classes/MxDiMuLong.s</code></p>
+</article>
+<article class="patch" id="0031">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0031-M68k-Narrow-comparisons-with-a-constant.patch">0031</a> Narrow comparisons with a constant</h3>
+<p>A word compared with a constant was widened to a long, as x86 wants. Now it stays a word, and a long known to be an extended byte or word is compared as one.</p>
+<p class="tests">Tests: <code>Control/narrow-compare.ll</code></p>
+</article>
+<article class="patch" id="0032">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0032-M68k-Use-bit-fields-and-operations-on-the-low-word.patch">0032</a> Use bit fields and operations on the low word</h3>
+<p>BFEXTU, BFEXTS and BFFFO were not used. Now they are a shift and a mask, a shift by more than 8 and CTLZ; on the 68040 and the 68060, slower at the first two, only CTLZ. AND, OR and EOR of a long with a constant that changes only its low word are on the word.</p>
+<p class="tests">Tests: <code>Bits/bit-field.ll</code>, <code>Bits/bit-field-encoding.ll</code>, <code>Arith/logic-low-word.ll</code></p>
+</article>
+<article class="patch" id="0033">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0033-M68k-Add-a-peephole-pass.patch">0033</a> Add a peephole pass</h3>
+<p>A pass at the end, only when optimising, rewrites instructions next to each other now that it is known which registers are free: operations on memory, MOVE from memory to memory, long immediates through MOVEQ, SUBQ for a comparison, EXG instead of saving CCR around a copy, EXTB.L, and no TST after an instruction that has set the same flags.</p>
+<p class="tests">Tests: <code>peephole.ll</code>, <code>peephole.mir</code>; the pass added to <code>pipeline.ll</code></p>
+</article>
+</div></main>
+<footer class="band muted"><div class="in">
+<p>Tests without a folder are in <code>llvm/test/CodeGen/M68k</code>. Not affiliated with the LLVM or the Rust projects.</p>
+</div></footer>
+</body>
+</html>

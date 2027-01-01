@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>llvm-m68k-builds - LLVM for the 68020, corrected and faster</title>
+<meta name="description" content="Builds of LLVM's llc for the Motorola 68000 family, with 33 patches: 9 corrections and 24 that make smaller and faster code for the 68020 and later. For Rust on the Amiga.">
+<link rel="canonical" href="https://blue-noah.github.io/llvm-m68k-builds/">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="llvm-m68k-builds - LLVM for the 68020, corrected and faster">
+<meta property="og:description" content="Builds of LLVM's llc for the Motorola 68000 family, with 33 patches. For Rust on the Amiga.">
+<meta property="og:url" content="https://blue-noah.github.io/llvm-m68k-builds/">
+<meta property="og:image" content="https://blue-noah.github.io/llvm-m68k-builds/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The same function in 66 bytes of 68020 code before the patches and in 8 after">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+<header class="band"><div class="in">
+<nav aria-label="Pages">
+<a href="patches.html">The 33 patches</a>
+<a href="https://github.com/blue-noah/llvm-m68k-builds/releases/latest">Download</a>
+<a href="https://github.com/blue-noah/llvm-m68k-builds">Source</a>
+</nav>
+<h1>LLVM writes better code for the 68020 now</h1>
+<p class="lead">Builds of <code>llc</code>, LLVM's code generator, for the Motorola 68000 family. Our 33 patches correct 9 errors and make the code smaller and faster on the 68020 and later. We made them for a game for the Amiga written in Rust.</p>
+<figure class="words">
+<dl>
+<div><dt><span>Before the last twelve patches</span><span>66 bytes</span></dt><dd><svg viewBox="0 0 328 26" aria-hidden="true"><path class="before" d="M0 0h8v26h-8zM10 0h8v26h-8zM20 0h8v26h-8zM30 0h8v26h-8zM40 0h8v26h-8zM50 0h8v26h-8zM60 0h8v26h-8zM70 0h8v26h-8zM80 0h8v26h-8zM90 0h8v26h-8zM100 0h8v26h-8zM110 0h8v26h-8zM120 0h8v26h-8zM130 0h8v26h-8zM140 0h8v26h-8zM150 0h8v26h-8zM160 0h8v26h-8zM170 0h8v26h-8zM180 0h8v26h-8zM190 0h8v26h-8zM200 0h8v26h-8zM210 0h8v26h-8zM220 0h8v26h-8zM230 0h8v26h-8zM240 0h8v26h-8zM250 0h8v26h-8zM260 0h8v26h-8zM270 0h8v26h-8zM280 0h8v26h-8zM290 0h8v26h-8zM300 0h8v26h-8zM310 0h8v26h-8zM320 0h8v26h-8z"/></svg></dd></div>
+<div><dt><span>Now</span><span>8 bytes</span></dt><dd><svg viewBox="0 0 328 26" aria-hidden="true"><path class="now" d="M0 0h8v26h-8zM10 0h8v26h-8zM20 0h8v26h-8zM30 0h8v26h-8z"/></svg></dd></div>
+</dl>
+<figcaption>The same function, which reads a 32-bit number at any address. Each block is one 16-bit word of machine code. The 68000 stops on an odd address, so the compiler read one byte at a time. The 68020 does not need that.</figcaption>
+</figure>
+</div></header>
+
+<main>
+<section class="band"><div class="in">
+<h2>Why this exists</h2>
+<p>Rust can already compile for the 68000: it uses LLVM, and LLVM has a backend for it. But that backend is young and experimental. When we tried it on <a href="https://github.com/blue-noah/HiraHira">HiraHira</a>, a puzzle game for the Amiga 1200, we found two problems:</p>
+<ul>
+<li><strong>Wrong code.</strong> Some programs gave wrong results, with no message. For example, a value changed between a comparison and its branch.</li>
+<li><strong>Slow code.</strong> The backend wrote what the first 68000 of 1979 needs, also when asked for a 68020.</li>
+</ul>
+<p>The goal is simple: correct code first, then code that uses what the 68020, 68030, 68040 and 68060 can do. The 68000 and the 68010 are not a goal: LLVM's tests still pass for them, but we tune nothing for them.</p>
+<p>The patches have not been proposed to LLVM yet.</p>
+</div></section>
+
+<section class="band muted"><div class="in">
+<h2>How it works with Rust</h2>
+<p>You do not need to rebuild Rust. Only the last step, from LLVM's bitcode to machine code, uses our program.</p>
+<ol class="steps">
+<li><b>1. rustc</b>The normal nightly compiles your crate. With <code>-C save-temps</code> it leaves the bitcode on disk.</li>
+<li class="ours"><b>2. Our llc</b>It reads the bitcode and writes the object file for the 68020.</li>
+<li><b>3. Linker</b>GNU ld for m68k links the objects. For AmigaOS, vlink then writes a program in its format.</li>
+</ol>
+<h3>1. Get the nightly that has the same LLVM</h3>
+<p>The releases <code>23.1.7-r*</code> go with <code>nightly-2026-12-14</code>.</p>
+<pre><code>rustup toolchain install nightly-2026-12-14 --component rust-src</code></pre>
+<h3>2. Compile and keep the bitcode</h3>
+<pre><code>RUSTFLAGS="-C target-cpu=M68020 -C save-temps" \
+  cargo +nightly-2026-12-14 rustc --lib --crate-type staticlib --release \
+  --target m68k-unknown-none-elf -Z build-std=core,compiler_builtins</code></pre>
+<p>Link-time optimization must be on in the release profile (<code>lto = true</code>), so that your crate and the library become one file.</p>
+<h3>3. Run llc on it</h3>
+<pre><code>llc -O2 -mcpu=M68020 -filetype=obj -relocation-model=static -code-model=large \
+  -function-sections -data-sections -trap-unreachable -no-trap-after-noreturn \
+  -o program.o program.bc</code></pre>
+<p>Do the same for the bitcode of <code>compiler_builtins</code>, the library with the arithmetic that the processor does not have. It stays outside the link-time optimization.</p>
+<p>A complete example is the <a href="https://github.com/blue-noah/dinoshark-game/blob/main/amiga/Makefile">Amiga Makefile of Dinoshark</a>.</p>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>What changes in the code</h2>
+<p>All the examples are the real output of two releases, <code>r1</code> with 21 patches and <code>r2</code> with 33, at <code>-O2</code> for the 68020.</p>
+<h3>A quotient and its remainder</h3>
+<div class="pair">
+<div><p>Before: a division, then a multiplication and a subtraction. 50 bytes with the saved registers.</p>
+<pre><code>move.l  %d0, %d2
+divu.l  %d1, %d2
+move.l  %d2, %d3
+muls.l  %d1, %d3
+sub.l   %d3, %d0</code></pre></div>
+<div><p>Now: one instruction gives both. 16 bytes in all.</p>
+<pre><code>divul.l %d1, %d1:%d0</code></pre></div>
+</div>
+<h3>An element of a table</h3>
+<div class="pair">
+<div><p>Before: the index is multiplied by four first.</p>
+<pre><code>lsl.l   #2, %d0
+move.l  (0,%a0,%d0), %d0</code></pre></div>
+<div><p>Now: the address does it, and it costs nothing.</p>
+<pre><code>move.l  (0,%a0,%d0*4), %d0</code></pre></div>
+</div>
+<h3>A division by ten</h3>
+<div class="pair">
+<div><p>Before: 12 bytes, but the division alone takes 78 cycles.</p>
+<pre><code>moveq   #10, %d1
+divu.l  %d1, %d0</code></pre></div>
+<div><p>Now: 18 bytes, and a multiplication of 43 cycles in its place.</p>
+<pre><code>move.l  #-858993459, %d0
+mulu.l  %d0, %d0:%d1
+lsr.l   #3, %d0</code></pre></div>
+</div>
+</div></section>
+
+<section class="band muted"><div class="in">
+<h2>What two games gain</h2>
+<p>Measured in the emulator Copperline on 1 January 2027, from release <code>r1</code> to the code of <code>r2</code>. Nothing was measured on a real Amiga yet.</p>
+<div class="scroll"><table>
+<thead><tr><th>Game</th><th class="n">r1</th><th class="n">r2</th></tr></thead>
+<tbody>
+<tr><td>HiraHira: machine code of the game, bytes</td><td class="n">261,622</td><td class="n">233,308</td></tr>
+<tr><td>HiraHira: fields skipped in the demo game, Amiga 1200</td><td class="n">1,613</td><td class="n">1,192</td></tr>
+<tr><td>HiraHira: the same, with a 68030 at 50 MHz</td><td class="n">80</td><td class="n">80</td></tr>
+<tr><td>Dinoshark: program, bytes</td><td class="n">347,612</td><td class="n">324,380</td></tr>
+<tr><td>Dinoshark: heaviest frame, Amiga 1200</td><td class="n">75%</td><td class="n">63%</td></tr>
+<tr><td>Dinoshark: the same, with a 68030 at 50 MHz</td><td class="n">27%</td><td class="n">20%</td></tr>
+</tbody></table></div>
+<p>A field is 1/50 of a second. The heaviest frame is the part of a field that the work of one picture takes: less is better.</p>
+<p>One thing got slower: on the 68030, one part of HiraHira's drawing takes 141 microseconds a field and took 127. We do not know why yet.</p>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>The patches</h2>
+<p>The patches are text files in <a href="https://github.com/blue-noah/llvm-m68k-builds/tree/main/patches"><code>patches/</code></a>, one for each change, each with its test. <a href="patches.html">The page of the patches</a> describes all of them.</p>
+<h3>Nine corrections</h3>
+<ul>
+<li><strong>Wrong decisions:</strong> flags lost or read too late, in <a href="patches.html#0001">0001</a> and <a href="patches.html#0005">0005</a>.</li>
+<li><strong>Wrong values:</strong> constants, addresses and saved registers, in <a href="patches.html#0002">0002</a>, <a href="patches.html#0004">0004</a>, <a href="patches.html#0006">0006</a> and <a href="patches.html#0007">0007</a>.</li>
+<li><strong>Wrong instructions:</strong> a bad encoding, and instructions that do not exist, in <a href="patches.html#0003">0003</a> and <a href="patches.html#0008">0008</a>.</li>
+<li><strong>Overflow never reported:</strong> in Rust, <code>checked_mul</code> on 8 and 16 bits always said that the result was good, in <a href="patches.html#0022">0022</a>.</li>
+</ul>
+<h3>Twenty-four that make better code</h3>
+<ul>
+<li><strong>Shorter instructions for small numbers:</strong> <a href="patches.html#0009">0009</a>, <a href="patches.html#0019">0019</a>, <a href="patches.html#0021">0021</a>, <a href="patches.html#0023">0023</a>, <a href="patches.html#0024">0024</a>, <a href="patches.html#0025">0025</a>.</li>
+<li><strong>Comparisons:</strong> <a href="patches.html#0010">0010</a>, <a href="patches.html#0011">0011</a>, <a href="patches.html#0026">0026</a>, <a href="patches.html#0031">0031</a>.</li>
+<li><strong>Saved registers and copies:</strong> <a href="patches.html#0012">0012</a>, <a href="patches.html#0016">0016</a>, <a href="patches.html#0017">0017</a>, <a href="patches.html#0018">0018</a>.</li>
+<li><strong>Addresses:</strong> <a href="patches.html#0014">0014</a>, <a href="patches.html#0027">0027</a>, <a href="patches.html#0028">0028</a>, <a href="patches.html#0029">0029</a>.</li>
+<li><strong>Arithmetic and bits:</strong> <a href="patches.html#0013">0013</a>, <a href="patches.html#0015">0015</a>, <a href="patches.html#0020">0020</a>, <a href="patches.html#0030">0030</a>, <a href="patches.html#0032">0032</a>.</li>
+<li><strong>A last pass over the finished code:</strong> <a href="patches.html#0033">0033</a>.</li>
+</ul>
+</div></section>
+
+<section class="band muted"><div class="in">
+<h2>How we know that it is right</h2>
+<ul>
+<li><strong>LLVM's tests.</strong> All 211 tests of the backend pass, on Linux and on a Mac, before every release.</li>
+<li><strong>Random functions.</strong> For release <code>r2</code> we compiled random functions for the 68020, 68030, 68040 and 68060, ran them in an emulator and compared the results with those of a Mac. This is how we found the error of 0022. The emulator does not run the 68040 and the 68060 correctly, so their code ran on its 68020.</li>
+<li><strong>Two games.</strong> HiraHira and Dinoshark each play a recorded game. At the end, a number computed from it must be the same as on a Mac.</li>
+</ul>
+<h2>What does not work yet</h2>
+<ul>
+<li>With the small code model, a write to a global variable at an offset stops the compiler with <code>Cannot select</code>. Use <code>-code-model=large</code>.</li>
+<li>LLVM calls this backend experimental. Test your program.</li>
+</ul>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>Download or build</h2>
+<p>Each <a href="https://github.com/blue-noah/llvm-m68k-builds/releases/latest">release</a> has an archive for Linux x86-64 and one for Macs with Apple silicon, and their SHA-256 in <code>SHA256SUMS</code>. An archive has <code>bin/llc</code>, the patches and the license.</p>
+<p>To build it yourself:</p>
+<pre><code>git clone https://github.com/blue-noah/llvm-m68k-builds
+cd llvm-m68k-builds
+./build.sh ~/llvm-m68k</code></pre>
+<p>The script downloads LLVM at a fixed commit, applies the patches, builds <code>llc</code> and runs the tests. It needs zsh, git, a C++ compiler, CMake, Ninja, Python 3 and 4 GB of disk. The repository is not a fork of LLVM: it has only the patches and this script.</p>
+<p>To change a patch or to make a release, read <a href="https://github.com/blue-noah/llvm-m68k-builds#how-to-change-a-patch-or-make-a-release">the README</a>.</p>
+</div></section>
+</main>
+
+<footer class="band muted"><div class="in">
+<p>Not affiliated with the LLVM or the Rust projects. License: Apache 2.0 with LLVM exceptions. For the Zilog Z80 there is <a href="https://blue-noah.github.io/rust-z80-builds/">rust-z80-builds</a>.</p>
+</div></footer>
+</body>
+</html>
