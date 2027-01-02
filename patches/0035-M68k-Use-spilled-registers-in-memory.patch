@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Sat, 2 Jan 2027 10:02:53 +0100
+Subject: [PATCH] [M68k] Use spilled registers in memory
+
+A spilled register was always loaded before the instruction that reads
+it, and that took another register. Now ADD, SUB, AND, OR, CMP, MOVE and
+the extensions read it on the stack, and ADD, SUB, AND, OR, ADDQ and
+SUBQ of a spilled register with its result in the same slot are done
+there. A narrow value is at the end of its slot: the machine is big
+endian. CMP32xp is the CMP32xr of a slot with a register of either kind,
+and becomes CMP.L or CMPA.L after register allocation.
+
+fold-spilled-registers.ll covers it.
+---
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   |  13 ++
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        | 177 ++++++++++++++++++
+ llvm/lib/Target/M68k/M68kInstrInfo.h          |  11 ++
+ .../CodeGen/M68k/fold-spilled-registers.ll    | 147 +++++++++++++++
+ llvm/test/MC/M68k/Arith/Classes/MxCMP_RM.s    |   5 +
+ 5 files changed, 353 insertions(+)
+ create mode 100644 llvm/test/CodeGen/M68k/fold-spilled-registers.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 204e173ed..89b1b920e 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -1343,6 +1343,19 @@ def CMPA32r : MxInst<(outs), (ins MxXRD32:$lhs, MxARD32:$rhs),
+ let AddedComplexity = 1 in
+ def CMP32xr : MxPseudo<(outs), (ins MxXRD32:$lhs, MxXRD32:$rhs),
+                        [(set CCR, (MxCmp i32:$lhs, i32:$rhs))]>;
++
++// The same with the left side in memory, when a spilled register is folded.
++let mayLoad = 1 in {
++def CMPA32p : MxInst<(outs), (ins MxARD32:$reg, MxType32.POp:$mem),
++                     "cmpa.l\t$mem, $reg", []> {
++  defvar Mem = MxEncAddrMode_p<"mem">;
++  let Inst = (ascend (descend 0b1011, (operand "$reg", 3), /*OPMODE*/0b111,
++                              Mem.EA),
++                     Mem.Supplement);
++}
++
++def CMP32xp : MxPseudo<(outs), (ins MxXRD32:$reg, MxType32.POp:$mem)>;
++} // mayLoad = 1
+ } // Defs = [CCR]
+ 
+ /// An add of a constant to a long whose flags are not read is ADD32xi, which
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 36e59e1d7..141e83aee 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -793,6 +793,12 @@ bool M68kInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+                                                      : M68k::CMPA32r));
+     return true;
+   }
++  case M68k::CMP32xp: {
++    Register RHS = MI.getOperand(0).getReg();
++    MI.setDesc(get(M68k::DR32RegClass.contains(RHS) ? M68k::CMP32dp
++                                                     : M68k::CMPA32p));
++    return true;
++  }
+ 
+   // ADDI.L in a data register; in an address register LEA, or ADDA.L for a
+   // constant of more than 16 bits. Neither writes the flags, which the pseudo
+@@ -1098,6 +1104,177 @@ unsigned getLoadRegOpcode(unsigned DstReg, const TargetRegisterClass *RC,
+ }
+ } // end anonymous namespace
+ 
++namespace {
++/// How a register operand becomes one in memory.
++struct MxFold {
++  unsigned Opcode = 0;
++  /// The bytes of the operand.
++  unsigned Size = 0;
++  enum {
++    InPlace, ///< the address takes the place of the register
++    Swap,    ///< CMP Rl, Rr: the address goes after Rr
++    Tied     ///< $dst = OP $dst, X: the operation is done in memory
++  } Kind = InPlace;
++};
++} // namespace
++
++/// The instruction that does what \p Opc does with operand \p OpIdx in memory,
++/// at (d16,An).
++static MxFold getFold(unsigned Opc, unsigned OpIdx) {
++#define USE(FROM, TO, SIZE, IDX)                                               \
++  case M68k::FROM:                                                             \
++    if (OpIdx == IDX)                                                          \
++      return {M68k::TO, SIZE, MxFold::InPlace};                                \
++    break;
++#define BOTH(FROM, USED, WRITTEN, SIZE)                                        \
++  case M68k::FROM:                                                             \
++    if (OpIdx == 2)                                                            \
++      return {M68k::USED, SIZE, MxFold::InPlace};                              \
++    if (OpIdx == 0)                                                            \
++      return {M68k::WRITTEN, SIZE, MxFold::Tied};                              \
++    break;
++#define WRITTEN(FROM, TO, SIZE)                                                \
++  case M68k::FROM:                                                             \
++    if (OpIdx == 0)                                                            \
++      return {M68k::TO, SIZE, MxFold::Tied};                                   \
++    break;
++#define ARITH(OP)                                                              \
++  BOTH(OP##8dd, OP##8dp, OP##8pd, 1)                                           \
++  BOTH(OP##16dd, OP##16dp, OP##16pd, 2)                                        \
++  BOTH(OP##32dd, OP##32dp, OP##32pd, 4)                                        \
++  USE(OP##16dr, OP##16dp, 2, 2)                                                \
++  USE(OP##32dr, OP##32dp, 4, 2)                                                \
++  WRITTEN(OP##8di, OP##8pi, 1)                                                 \
++  WRITTEN(OP##16di, OP##16pi, 2)                                               \
++  WRITTEN(OP##32di, OP##32pi, 4)
++#define COMPARE(FROM, TO, SIZE)                                                \
++  case M68k::FROM:                                                             \
++    if (OpIdx == 0)                                                            \
++      return {M68k::TO, SIZE, MxFold::Swap};                                   \
++    break;
++#define LOAD(MODE)                                                             \
++  USE(MOV8d##MODE, MOV8p##MODE, 1, 0)                                          \
++  USE(MOV16d##MODE, MOV16p##MODE, 2, 0)                                        \
++  USE(MOV16r##MODE, MOV16p##MODE, 2, 0)                                        \
++  USE(MOV32d##MODE, MOV32p##MODE, 4, 0)                                        \
++  USE(MOV32a##MODE, MOV32p##MODE, 4, 0)                                        \
++  USE(MOV32r##MODE, MOV32p##MODE, 4, 0)
++
++  switch (Opc) {
++  default:
++    break;
++    ARITH(ADD)
++    ARITH(SUB)
++    ARITH(AND)
++    ARITH(OR)
++    USE(ADD32ar, ADD32ap, 4, 2)
++    USE(SUB32ar, SUB32ap, 4, 2)
++    WRITTEN(ADD32xi, ADD32pi, 4)
++    WRITTEN(ADDQ8d, ADDQ8p, 1)
++    WRITTEN(ADDQ16d, ADDQ16p, 2)
++    WRITTEN(ADDQ32d, ADDQ32p, 4)
++    WRITTEN(ADDQ32r, ADDQ32p, 4)
++    WRITTEN(SUBQ8d, SUBQ8p, 1)
++    WRITTEN(SUBQ16d, SUBQ16p, 2)
++    WRITTEN(SUBQ32d, SUBQ32p, 4)
++    WRITTEN(SUBQ32r, SUBQ32p, 4)
++    COMPARE(CMP8dd, CMP8dp, 1)
++    COMPARE(CMP16dr, CMP16dp, 2)
++    COMPARE(CMP32dr, CMP32dp, 4)
++    COMPARE(CMP32xr, CMP32xp, 4)
++    USE(CMP8di, CMP8pi, 1, 1)
++    USE(CMP16di, CMP16pi, 2, 1)
++    USE(CMP32di, CMP32pi, 4, 1)
++    USE(MOVZXd32d8, MOVZXd32p8, 1, 1)
++    USE(MOVZXd32d16, MOVZXd32p16, 2, 1)
++    USE(MOVZXd16d8, MOVZXd16p8, 1, 1)
++    USE(MOVSXd32d8, MOVSXd32p8, 1, 1)
++    USE(MOVSXd32d16, MOVSXd32p16, 2, 1)
++    USE(MOVSXd16d8, MOVSXd16p8, 1, 1)
++    LOAD(j)
++    LOAD(p)
++    LOAD(f)
++    LOAD(k)
++    LOAD(q)
++    LOAD(b)
++  }
++  // The address of a store comes before the value, in one operand or more.
++  switch (Opc) {
++  default:
++    break;
++#define STOREAT(MODE, IDX)                                                     \
++  USE(MOV8##MODE##d, MOV8##MODE##p, 1, IDX)                                    \
++  USE(MOV16##MODE##d, MOV16##MODE##p, 2, IDX)                                  \
++  USE(MOV16##MODE##r, MOV16##MODE##p, 2, IDX)                                  \
++  USE(MOV32##MODE##d, MOV32##MODE##p, 4, IDX)                                  \
++  USE(MOV32##MODE##a, MOV32##MODE##p, 4, IDX)                                  \
++  USE(MOV32##MODE##r, MOV32##MODE##p, 4, IDX)
++    STOREAT(j, 1)
++    STOREAT(b, 1)
++    STOREAT(p, 2)
++    STOREAT(f, 4)
++  }
++#undef USE
++#undef BOTH
++#undef WRITTEN
++#undef ARITH
++#undef COMPARE
++#undef LOAD
++#undef STOREAT
++  return {};
++}
++
++MachineInstr *M68kInstrInfo::foldMemoryOperandImpl(
++    MachineFunction &MF, MachineInstr &MI, ArrayRef<unsigned> Ops,
++    int FrameIndex, MachineInstr *&CopyMI, LiveIntervals *LIS,
++    VirtRegMap *VRM) const {
++  if (Ops.size() != 1)
++    return nullptr;
++  unsigned OpIdx = Ops[0];
++  MxFold Fold = getFold(MI.getOpcode(), OpIdx);
++  if (!Fold.Opcode)
++    return nullptr;
++  if (Fold.Kind == MxFold::Tied && !MI.isRegTiedToUseOperand(0))
++    return nullptr;
++  // The flags may be live here only if the instruction wrote them already.
++  const MCInstrDesc &Desc = get(Fold.Opcode);
++  if (Desc.hasImplicitDefOfPhysReg(M68k::CCR) &&
++      !MI.definesRegister(M68k::CCR, &TRI))
++    return nullptr;
++
++  // The machine is big endian: a narrow value is at the end of the slot.
++  int64_t Slot = MF.getFrameInfo().getObjectSize(FrameIndex);
++  if (Slot < Fold.Size)
++    return nullptr;
++  int64_t Offset = Slot - Fold.Size;
++
++  MachineInstrBuilder MIB(MF, MF.CreateMachineInstr(Desc, MI.getDebugLoc()));
++  auto AddSlot = [&] { MIB.addImm(Offset).addFrameIndex(FrameIndex); };
++  switch (Fold.Kind) {
++  case MxFold::InPlace:
++    for (unsigned I = 0, E = MI.getNumExplicitOperands(); I != E; ++I) {
++      if (I == OpIdx)
++        AddSlot();
++      else
++        MIB.add(MI.getOperand(I));
++    }
++    break;
++  case MxFold::Swap:
++    MIB.add(MI.getOperand(1));
++    AddSlot();
++    break;
++  case MxFold::Tied:
++    AddSlot();
++    MIB.add(MI.getOperand(2));
++    break;
++  }
++  if (MI.registerDefIsDead(M68k::CCR, &TRI))
++    if (MachineOperand *MO = MIB->findRegisterDefOperand(M68k::CCR, &TRI))
++      MO->setIsDead();
++  MI.getParent()->insert(MI.getIterator(), MIB);
++  return MIB;
++}
++
+ bool M68kInstrInfo::getStackSlotRange(const TargetRegisterClass *RC,
+                                       unsigned SubIdx, unsigned &Size,
+                                       unsigned &Offset,
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.h b/llvm/lib/Target/M68k/M68kInstrInfo.h
+index 9bcd5ba5d..c300f12f6 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.h
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.h
+@@ -295,6 +295,17 @@ public:
+       unsigned SubReg = 0,
+       MachineInstr::MIFlag Flags = MachineInstr::NoFlags) const override;
+ 
++  /// A register of an instruction may be in memory even if it is only the low
++  /// part of the value there.
++  bool isSubregFoldable() const override { return true; }
++
++  using TargetInstrInfo::foldMemoryOperandImpl;
++  MachineInstr *
++  foldMemoryOperandImpl(MachineFunction &MF, MachineInstr &MI,
++                        ArrayRef<unsigned> Ops, int FrameIndex,
++                        MachineInstr *&CopyMI, LiveIntervals *LIS = nullptr,
++                        VirtRegMap *VRM = nullptr) const override;
++
+   bool expandPostRAPseudo(MachineInstr &MI) const override;
+ 
+   bool isPCRelRegisterOperandLegal(const MachineOperand &MO) const override;
+diff --git a/llvm/test/CodeGen/M68k/fold-spilled-registers.ll b/llvm/test/CodeGen/M68k/fold-spilled-registers.ll
+new file mode 100644
+index 000000000..56645bb95
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/fold-spilled-registers.ll
+@@ -0,0 +1,147 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; NOTE: run utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s
++
++; The first inline assembler takes every register, so %x is spilled, and the
++; second gives %y after it: the instruction that has both reads %x on the stack
++; instead of loading it first.
++
++define i32 @add(ptr %p) nounwind {
++; CHECK-LABEL: add:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    lea (-48,%sp), %sp
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (4,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    move.l (52,%sp), %a0
++; CHECK-NEXT:    move.l (%a0), (0,%sp) ; 4-byte Folded Spill
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    add.l (0,%sp), %d0 ; 4-byte Folded Reload
++; CHECK-NEXT:    movem.l (4,%sp), %d2-%d7/%a2-%a6 ; 48-byte Folded Reload
++; CHECK-NEXT:    lea (48,%sp), %sp
++; CHECK-NEXT:    rts
++  %x = load volatile i32, ptr %p
++  call void asm sideeffect "", "~{d0},~{d1},~{d2},~{d3},~{d4},~{d5},~{d6},~{d7},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6}"()
++  %y = call i32 asm sideeffect "", "=d"()
++  %r = add i32 %y, %x
++  ret i32 %r
++}
++
++define i16 @sub_word(ptr %p) nounwind {
++; CHECK-LABEL: sub_word:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    lea (-48,%sp), %sp
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (4,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    move.l (52,%sp), %a0
++; CHECK-NEXT:    move.w (%a0), (2,%sp) ; 2-byte Folded Spill
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    sub.w (2,%sp), %d0 ; 2-byte Folded Reload
++; CHECK-NEXT:    movem.l (4,%sp), %d2-%d7/%a2-%a6 ; 48-byte Folded Reload
++; CHECK-NEXT:    lea (48,%sp), %sp
++; CHECK-NEXT:    rts
++  %x = load volatile i16, ptr %p
++  call void asm sideeffect "", "~{d0},~{d1},~{d2},~{d3},~{d4},~{d5},~{d6},~{d7},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6}"()
++  %y = call i16 asm sideeffect "", "=d"()
++  %r = sub i16 %y, %x
++  ret i16 %r
++}
++
++; A byte is the low half of its word on the stack: the odd address.
++define i8 @or_byte(ptr %p) nounwind {
++; CHECK-LABEL: or_byte:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    lea (-48,%sp), %sp
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (4,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    move.l (52,%sp), %a0
++; CHECK-NEXT:    move.b (%a0), (3,%sp) ; 2-byte Folded Spill
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    or.b (3,%sp), %d0 ; 2-byte Folded Reload
++; CHECK-NEXT:    movem.l (4,%sp), %d2-%d7/%a2-%a6 ; 48-byte Folded Reload
++; CHECK-NEXT:    lea (48,%sp), %sp
++; CHECK-NEXT:    rts
++  %x = load volatile i8, ptr %p
++  call void asm sideeffect "", "~{d0},~{d1},~{d2},~{d3},~{d4},~{d5},~{d6},~{d7},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6}"()
++  %y = call i8 asm sideeffect "", "=d"()
++  %r = or i8 %y, %x
++  ret i8 %r
++}
++
++define i1 @compare(ptr %p) nounwind {
++; CHECK-LABEL: compare:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    lea (-48,%sp), %sp
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (4,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    move.l (52,%sp), %a0
++; CHECK-NEXT:    move.l (%a0), (0,%sp) ; 4-byte Folded Spill
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    cmp.l (0,%sp), %d0 ; 4-byte Folded Reload
++; CHECK-NEXT:    scs %d0
++; CHECK-NEXT:    movem.l (4,%sp), %d2-%d7/%a2-%a6 ; 48-byte Folded Reload
++; CHECK-NEXT:    lea (48,%sp), %sp
++; CHECK-NEXT:    rts
++  %x = load volatile i32, ptr %p
++  call void asm sideeffect "", "~{d0},~{d1},~{d2},~{d3},~{d4},~{d5},~{d6},~{d7},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6}"()
++  %y = call i32 asm sideeffect "", "=d"()
++  %r = icmp ult i32 %y, %x
++  ret i1 %r
++}
++
++define i1 @compare_byte(ptr %p) nounwind {
++; CHECK-LABEL: compare_byte:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    lea (-48,%sp), %sp
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (4,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    move.l (52,%sp), %a0
++; CHECK-NEXT:    move.b (%a0), (3,%sp) ; 2-byte Folded Spill
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    move.w (2,%sp), %d1
++; CHECK-NEXT:    cmp.b %d0, %d1
++; CHECK-NEXT:    seq %d0
++; CHECK-NEXT:    movem.l (4,%sp), %d2-%d7/%a2-%a6 ; 48-byte Folded Reload
++; CHECK-NEXT:    lea (48,%sp), %sp
++; CHECK-NEXT:    rts
++  %x = load volatile i8, ptr %p
++  call void asm sideeffect "", "~{d0},~{d1},~{d2},~{d3},~{d4},~{d5},~{d6},~{d7},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6}"()
++  %y = call i8 asm sideeffect "", "=d"()
++  %r = icmp eq i8 %x, %y
++  ret i1 %r
++}
++
++; The sum is spilled too, to the same slot: it is done there.
++define i32 @sum_in_memory(ptr %p) nounwind {
++; CHECK-LABEL: sum_in_memory:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    lea (-48,%sp), %sp
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (4,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    move.l (52,%sp), %a0
++; CHECK-NEXT:    move.l (%a0), (0,%sp) ; 4-byte Folded Spill
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    addq.l #1, (0,%sp) ; 4-byte Folded Spill
++; CHECK-NEXT:    ;APP
++; CHECK-NEXT:    ;NO_APP
++; CHECK-NEXT:    movem.l (0,%sp), %d0/%d2-%d7/%a2-%a6
++; CHECK-NEXT:    lea (48,%sp), %sp
++; CHECK-NEXT:    rts
++  %x = load volatile i32, ptr %p
++  call void asm sideeffect "", "~{d0},~{d1},~{d2},~{d3},~{d4},~{d5},~{d6},~{d7},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6}"()
++  br label %next
++
++next:
++  %r = add i32 %x, 1
++  call void asm sideeffect "", "~{d0},~{d1},~{d2},~{d3},~{d4},~{d5},~{d6},~{d7},~{a0},~{a1},~{a2},~{a3},~{a4},~{a5},~{a6}"()
++  ret i32 %r
++}
+diff --git a/llvm/test/MC/M68k/Arith/Classes/MxCMP_RM.s b/llvm/test/MC/M68k/Arith/Classes/MxCMP_RM.s
+index 1cbe507d3..45c07997c 100644
+--- a/llvm/test/MC/M68k/Arith/Classes/MxCMP_RM.s
++++ b/llvm/test/MC/M68k/Arith/Classes/MxCMP_RM.s
+@@ -94,3 +94,8 @@ cmp.l	(%a1), %d2
+ ; CHECK:      cmp.l  (%a1), %d3
+ ; CHECK-SAME: encoding: [0xb6,0x91]
+ cmp.l	(%a1), %d3
++
++; CMPA, with an address register on the right.
++; CHECK:      cmpa.l  (8,%sp), %a1
++; CHECK-SAME: encoding: [0xb3,0xef,0x00,0x08]
++cmpa.l	(8,%sp), %a1
