@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Demis Gallisto <diuis@yahoo.it>
+Date: Sat, 2 Jan 2027 10:02:52 +0100
+Subject: [PATCH] [M68k] Know the loads and stores of the stack slots
+
+The register allocator, MachineLICM and stack slot coloring ask the
+target which instructions load and store a spilled register, and here
+nobody answered: a reload repeated in a loop stayed there, and a store
+of a value already on the stack was not seen as useless.
+
+A spilled byte is the low half of a word, and its MOVEM pseudos had the
+register class of a word, which the machine verifier refuses. They have
+their own now.
+
+PR57660.ll shows the reload out of its loop.
+---
+ llvm/lib/Target/M68k/M68kExpandPseudo.cpp |  2 ++
+ llvm/lib/Target/M68k/M68kInstrData.td     |  3 +++
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp    | 28 ++++++++++++++++++++++-
+ llvm/lib/Target/M68k/M68kInstrInfo.h      |  6 +++++
+ llvm/test/CodeGen/M68k/PR57660.ll         |  2 +-
+ 5 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index e9eb66fa1..8c352a46e 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -198,6 +198,7 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+   case M68k::MOVM32jm_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM32jm), /*IsRM=*/false);
+ 
++  case M68k::MOVM8pm_P:
+   case M68k::MOVM16pm_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM16pm), /*IsRM=*/false);
+   case M68k::MOVM32pm_P:
+@@ -208,6 +209,7 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+   case M68k::MOVM32mj_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM32mj), /*IsRM=*/true);
+ 
++  case M68k::MOVM8mp_P:
+   case M68k::MOVM16mp_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM16mp), /*IsRM=*/true);
+   case M68k::MOVM32mp_P:
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 0c548dd17..536380ca6 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -373,6 +373,8 @@ class MxMOVEM_RM_Pseudo<MxType TYPE, MxOperand MEMOp>
+ def MOVM16jm_P : MxMOVEM_MR_Pseudo<MxType16r, MxType16.JOp>;
+ def MOVM32jm_P : MxMOVEM_MR_Pseudo<MxType32r, MxType32.JOp>;
+ 
++// A byte is spilled as the low half of a word.
++def MOVM8pm_P  : MxMOVEM_MR_Pseudo<MxType8d,  MxType16.POp>;
+ def MOVM16pm_P : MxMOVEM_MR_Pseudo<MxType16r, MxType16.POp>;
+ def MOVM32pm_P : MxMOVEM_MR_Pseudo<MxType32r, MxType32.POp>;
+ 
+@@ -380,6 +382,7 @@ def MOVM32pm_P : MxMOVEM_MR_Pseudo<MxType32r, MxType32.POp>;
+ def MOVM16mj_P : MxMOVEM_RM_Pseudo<MxType16r, MxType16.JOp>;
+ def MOVM32mj_P : MxMOVEM_RM_Pseudo<MxType32r, MxType32.JOp>;
+ 
++def MOVM8mp_P  : MxMOVEM_RM_Pseudo<MxType8d,  MxType16.POp>;
+ def MOVM16mp_P : MxMOVEM_RM_Pseudo<MxType16r, MxType16.POp>;
+ def MOVM32mp_P : MxMOVEM_RM_Pseudo<MxType32r, MxType32.POp>;
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 63c1ae951..36e59e1d7 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -1074,7 +1074,7 @@ unsigned getLoadStoreRegOpcode(unsigned Reg, const TargetRegisterClass *RC,
+     if (M68k::XR16RegClass.hasSubClassEq(RC))
+       return load ? M68k::MOVM16mp_P : M68k::MOVM16pm_P;
+     if (M68k::DR8RegClass.hasSubClassEq(RC))
+-      return load ? M68k::MOVM16mp_P : M68k::MOVM16pm_P;
++      return load ? M68k::MOVM8mp_P : M68k::MOVM8pm_P;
+     if (M68k::CCRCRegClass.hasSubClassEq(RC))
+       return load ? M68k::MOVM16mp_P : M68k::MOVM16pm_P;
+     llvm_unreachable("Unknown 2-byte regclass");
+@@ -1108,6 +1108,32 @@ bool M68kInstrInfo::getStackSlotRange(const TargetRegisterClass *RC,
+   return true;
+ }
+ 
++Register M68kInstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
++                                            int &FrameIndex) const {
++  // Only what loadRegFromStackSlot writes: the callers may erase it, and
++  // unlike a MOVE it leaves the flags alone.
++  if (MI.getOpcode() != M68k::MOVM8mp_P &&
++      MI.getOpcode() != M68k::MOVM16mp_P && MI.getOpcode() != M68k::MOVM32mp_P)
++    return Register();
++  if (MI.getOperand(0).getSubReg() || !MI.getOperand(2).isFI() ||
++      !MI.getOperand(1).isImm() || MI.getOperand(1).getImm() != 0)
++    return Register();
++  FrameIndex = MI.getOperand(2).getIndex();
++  return MI.getOperand(0).getReg();
++}
++
++Register M68kInstrInfo::isStoreToStackSlot(const MachineInstr &MI,
++                                           int &FrameIndex) const {
++  if (MI.getOpcode() != M68k::MOVM8pm_P &&
++      MI.getOpcode() != M68k::MOVM16pm_P && MI.getOpcode() != M68k::MOVM32pm_P)
++    return Register();
++  if (MI.getOperand(2).getSubReg() || !MI.getOperand(1).isFI() ||
++      !MI.getOperand(0).isImm() || MI.getOperand(0).getImm() != 0)
++    return Register();
++  FrameIndex = MI.getOperand(1).getIndex();
++  return MI.getOperand(2).getReg();
++}
++
+ void M68kInstrInfo::storeRegToStackSlot(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register SrcReg,
+     bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register VReg,
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.h b/llvm/lib/Target/M68k/M68kInstrInfo.h
+index bfee15f55..9bcd5ba5d 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.h
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.h
+@@ -278,6 +278,12 @@ public:
+                          unsigned &Size, unsigned &Offset,
+                          const MachineFunction &MF) const override;
+ 
++  Register isLoadFromStackSlot(const MachineInstr &MI,
++                               int &FrameIndex) const override;
++
++  Register isStoreToStackSlot(const MachineInstr &MI,
++                              int &FrameIndex) const override;
++
+   void storeRegToStackSlot(
+       MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, Register SrcReg,
+       bool IsKill, int FrameIndex, const TargetRegisterClass *RC, Register VReg,
+diff --git a/llvm/test/CodeGen/M68k/PR57660.ll b/llvm/test/CodeGen/M68k/PR57660.ll
+index 293df08bf..5cdeb9606 100644
+--- a/llvm/test/CodeGen/M68k/PR57660.ll
++++ b/llvm/test/CodeGen/M68k/PR57660.ll
+@@ -9,9 +9,9 @@ define dso_local void @foo1() {
+ ; CHECK-NEXT:    .cfi_def_cfa_offset -6
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.w %d0, (0,%sp)
++; CHECK-NEXT:    move.w (0,%sp), %d0
+ ; CHECK-NEXT:  .LBB0_1: ; %do.body
+ ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
+-; CHECK-NEXT:    move.w (0,%sp), %d0
+ ; CHECK-NEXT:    tst.b %d0
+ ; CHECK-NEXT:    bne .LBB0_1
+ ; CHECK-NEXT:  ; %bb.2: ; %do.end

@@ -7,7 +7,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>The patches - llvm-m68k-builds</title>
-<meta name="description" content="What each of the 33 patches to LLVM's backend for the Motorola 68000 family changes, why, and the test that covers it.">
+<meta name="description" content="What each of the 35 patches to LLVM's backend for the Motorola 68000 family changes, why, and the test that covers it.">
 <link rel="canonical" href="https://blue-noah.github.io/llvm-m68k-builds/patches.html">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -20,8 +20,8 @@
 <a href="https://github.com/blue-noah/llvm-m68k-builds/releases/latest">Download</a>
 <a href="https://github.com/blue-noah/llvm-m68k-builds">Source</a>
 </nav>
-<h1>The 33 patches</h1>
-<p class="lead">9 correct an error. 24 make smaller or faster code. They apply in this order to the LLVM of Rust's nightly. “The game” is HiraHira. The number of each patch opens its file.</p>
+<h1>The 35 patches</h1>
+<p class="lead">9 correct an error. 26 make smaller or faster code. They apply in this order to the LLVM of Rust's nightly. “The game” is HiraHira. The number of each patch opens its file.</p>
 </div></header>
 <main class="band"><div class="in">
 <article class="patch" id="0001">
@@ -188,6 +188,16 @@
 <h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0033-M68k-Add-a-peephole-pass.patch">0033</a> Add a peephole pass</h3>
 <p>A pass at the end, only when optimising, rewrites instructions next to each other now that it is known which registers are free: operations on memory, MOVE from memory to memory, long immediates through MOVEQ, SUBQ for a comparison, EXG instead of saving CCR around a copy, EXTB.L, and no TST after an instruction that has set the same flags.</p>
 <p class="tests">Tests: <code>peephole.ll</code>, <code>peephole.mir</code>; the pass added to <code>pipeline.ll</code></p>
+</article>
+<article class="patch" id="0034">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0034-M68k-Know-the-loads-and-stores-of-the-stack-slots.patch">0034</a> Know the loads and stores of the stack slots</h3>
+<p>LLVM did not know which instructions load and store a spilled register, so it kept reloads in loops and stores of values already on the stack. A spilled byte had the register class of a word, which the machine verifier refuses.</p>
+<p class="tests">Tests: <code>PR57660.ll</code> regenerated</p>
+</article>
+<article class="patch" id="0035">
+<h3><a href="https://github.com/blue-noah/llvm-m68k-builds/blob/main/patches/0035-M68k-Use-spilled-registers-in-memory.patch">0035</a> Use spilled registers in memory</h3>
+<p>A spilled register was always loaded before the instruction that reads it, and took another register. Now ADD, SUB, AND, OR, CMP, MOVE and the extensions read it on the stack, and ADD, SUB, AND, OR, ADDQ and SUBQ with the result in the same slot are done there.</p>
+<p class="tests">Tests: <code>fold-spilled-registers.ll</code>, <code>Arith/Classes/MxCMP_RM.s</code> in <code>MC/M68k</code></p>
 </article>
 </div></main>
 <footer class="band muted"><div class="in">

@@ -6,14 +6,14 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>llvm-m68k-builds - LLVM for the 68020, corrected and faster</title>
-<meta name="description" content="Builds of LLVM's llc for the Motorola 68000 family, with 33 patches: 9 corrections and 24 that make smaller and faster code for the 68020 and later. For Rust on the Amiga.">
+<meta name="description" content="Builds of LLVM's llc for the Motorola 68000 family, with 35 patches: 9 corrections and 26 that make smaller and faster code for the 68020 and later. For Rust on the Amiga.">
 <link rel="canonical" href="https://blue-noah.github.io/llvm-m68k-builds/">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
 <meta property="og:type" content="website">
 <meta property="og:title" content="llvm-m68k-builds - LLVM for the 68020, corrected and faster">
-<meta property="og:description" content="Builds of LLVM's llc for the Motorola 68000 family, with 33 patches. For Rust on the Amiga.">
+<meta property="og:description" content="Builds of LLVM's llc for the Motorola 68000 family, with 35 patches. For Rust on the Amiga.">
 <meta property="og:url" content="https://blue-noah.github.io/llvm-m68k-builds/">
 <meta property="og:image" content="https://blue-noah.github.io/llvm-m68k-builds/og-image.png">
 <meta property="og:image:width" content="1200">
@@ -24,12 +24,12 @@
 <body>
 <header class="band"><div class="in">
 <nav aria-label="Pages">
-<a href="patches.html">The 33 patches</a>
+<a href="patches.html">The 35 patches</a>
 <a href="https://github.com/blue-noah/llvm-m68k-builds/releases/latest">Download</a>
 <a href="https://github.com/blue-noah/llvm-m68k-builds">Source</a>
 </nav>
 <h1>LLVM writes better code for the 68020 now</h1>
-<p class="lead">Builds of <code>llc</code>, LLVM's code generator, for the Motorola 68000 family. Our 33 patches correct 9 errors and make the code smaller and faster on the 68020 and later. We made them for a game for the Amiga written in Rust.</p>
+<p class="lead">Builds of <code>llc</code>, LLVM's code generator, for the Motorola 68000 family. Our 35 patches correct 9 errors and make the code smaller and faster on the 68020 and later. We made them for a game for the Amiga written in Rust.</p>
 <figure class="words">
 <dl>
 <div><dt><span>Before the last twelve patches</span><span>66 bytes</span></dt><dd><svg viewBox="0 0 328 26" aria-hidden="true"><path class="before" d="M0 0h8v26h-8zM10 0h8v26h-8zM20 0h8v26h-8zM30 0h8v26h-8zM40 0h8v26h-8zM50 0h8v26h-8zM60 0h8v26h-8zM70 0h8v26h-8zM80 0h8v26h-8zM90 0h8v26h-8zM100 0h8v26h-8zM110 0h8v26h-8zM120 0h8v26h-8zM130 0h8v26h-8zM140 0h8v26h-8zM150 0h8v26h-8zM160 0h8v26h-8zM170 0h8v26h-8zM180 0h8v26h-8zM190 0h8v26h-8zM200 0h8v26h-8zM210 0h8v26h-8zM220 0h8v26h-8zM230 0h8v26h-8zM240 0h8v26h-8zM250 0h8v26h-8zM260 0h8v26h-8zM270 0h8v26h-8zM280 0h8v26h-8zM290 0h8v26h-8zM300 0h8v26h-8zM310 0h8v26h-8zM320 0h8v26h-8z"/></svg></dd></div>
@@ -136,7 +136,7 @@ lsr.l   #3, %d0</code></pre></div>
 <li><strong>Wrong instructions:</strong> a bad encoding, and instructions that do not exist, in <a href="patches.html#0003">0003</a> and <a href="patches.html#0008">0008</a>.</li>
 <li><strong>Overflow never reported:</strong> in Rust, <code>checked_mul</code> on 8 and 16 bits always said that the result was good, in <a href="patches.html#0022">0022</a>.</li>
 </ul>
-<h3>Twenty-four that make better code</h3>
+<h3>Twenty-six that make better code</h3>
 <ul>
 <li><strong>Shorter instructions for small numbers:</strong> <a href="patches.html#0009">0009</a>, <a href="patches.html#0019">0019</a>, <a href="patches.html#0021">0021</a>, <a href="patches.html#0023">0023</a>, <a href="patches.html#0024">0024</a>, <a href="patches.html#0025">0025</a>.</li>
 <li><strong>Comparisons:</strong> <a href="patches.html#0010">0010</a>, <a href="patches.html#0011">0011</a>, <a href="patches.html#0026">0026</a>, <a href="patches.html#0031">0031</a>.</li>
@@ -144,13 +144,14 @@ lsr.l   #3, %d0</code></pre></div>
 <li><strong>Addresses:</strong> <a href="patches.html#0014">0014</a>, <a href="patches.html#0027">0027</a>, <a href="patches.html#0028">0028</a>, <a href="patches.html#0029">0029</a>.</li>
 <li><strong>Arithmetic and bits:</strong> <a href="patches.html#0013">0013</a>, <a href="patches.html#0015">0015</a>, <a href="patches.html#0020">0020</a>, <a href="patches.html#0030">0030</a>, <a href="patches.html#0032">0032</a>.</li>
 <li><strong>A last pass over the finished code:</strong> <a href="patches.html#0033">0033</a>.</li>
+<li><strong>Registers saved on the stack:</strong> <a href="patches.html#0034">0034</a> and <a href="patches.html#0035">0035</a>, which are not in a release yet.</li>
 </ul>
 </div></section>
 
 <section class="band muted"><div class="in">
 <h2>How we know that it is right</h2>
 <ul>
-<li><strong>LLVM's tests.</strong> All 211 tests of the backend pass, on Linux and on a Mac, before every release.</li>
+<li><strong>LLVM's tests.</strong> All 212 tests of the backend pass, on Linux and on a Mac, before every release.</li>
 <li><strong>Random functions.</strong> For release <code>r2</code> we compiled random functions for the 68020, 68030, 68040 and 68060, ran them in an emulator and compared the results with those of a Mac. This is how we found the error of 0022. The emulator does not run the 68040 and the 68060 correctly, so their code ran on its 68020.</li>
 <li><strong>Two games.</strong> HiraHira and Dinoshark each play a recorded game. At the end, a number computed from it must be the same as on a Mac.</li>
 </ul>
